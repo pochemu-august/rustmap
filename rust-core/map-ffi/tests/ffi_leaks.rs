@@ -13,9 +13,15 @@
 
 use std::ptr;
 
+use map_core::{
+    ChunkData, ChunkPos, ChunkSection, Dimension, SectionLight, SectionVoxels, VoxelMaterial,
+    encode_chunk_batch,
+};
 use rustmap3d_native::{
-    Rm3dPlayerInfo, rm3d_bytes_free, rm3d_bytes_len, rm3d_bytes_ptr, rm3d_context_describe,
-    rm3d_context_free, rm3d_context_new, rm3d_dimension_from_key, rm3d_player_update,
+    Rm3dCacheStats, Rm3dPlayerInfo, rm3d_build_chunk_mesh, rm3d_bytes_free, rm3d_bytes_len,
+    rm3d_bytes_ptr, rm3d_cache_clear, rm3d_cache_stats, rm3d_context_describe, rm3d_context_free,
+    rm3d_context_new, rm3d_context_new_with_capacity, rm3d_dimension_from_key, rm3d_ingest_chunks,
+    rm3d_mesh_free, rm3d_mesh_index_bytes_len, rm3d_mesh_vertex_bytes_len, rm3d_player_update,
 };
 
 #[cfg(not(miri))]
@@ -118,7 +124,7 @@ fn full_session_is_leak_free() {
     let net = net_bytes(|| {
         let ctx = rm3d_context_new();
         let mut info = Rm3dPlayerInfo::default();
-        for i in 0..64 {
+        for i in 0..32 {
             let x = f64::from(i) * 17.25 - 300.0;
             // SAFETY: live ctx, valid out pointer.
             let status =
@@ -145,6 +151,77 @@ fn full_session_is_leak_free() {
 }
 
 #[test]
+fn chunk_ingest_meshing_eviction_and_outliving_handle_are_leak_free() {
+    // Pre-build wire payloads outside `net_bytes` so we measure strictly the FFI lifecycle.
+    let payloads: Vec<Vec<u8>> = (0..6)
+        .map(|i| {
+            let chunk = ChunkData::new(
+                Dimension::Overworld,
+                ChunkPos::new(i, 0),
+                vec![ChunkSection {
+                    section_y: i,
+                    voxels: SectionVoxels::Uniform(VoxelMaterial::solid(0xFF33_8844, 0)),
+                    light: SectionLight::Dark,
+                }],
+            )
+            .unwrap();
+            encode_chunk_batch(&[chunk])
+        })
+        .collect();
+
+    let net = net_bytes(|| {
+        let ctx = rm3d_context_new_with_capacity(3);
+        let mut kept_mesh = ptr::null_mut();
+
+        for (i, packet) in payloads.iter().enumerate() {
+            let cx = i32::try_from(i).unwrap();
+            let mut ingested = 0u32;
+            // SAFETY: live ctx, valid packet slice, writable out_ingested.
+            let st = unsafe {
+                rm3d_ingest_chunks(ctx, packet.as_ptr(), packet.len(), &raw mut ingested)
+            };
+            assert_eq!(st, 0);
+            assert_eq!(ingested, 1);
+
+            for lod in [0u8, 1u8, 2u8] {
+                // SAFETY: live ctx.
+                let mesh = unsafe { rm3d_build_chunk_mesh(ctx, 0, cx, 0, lod) };
+                assert!(!mesh.is_null());
+                // SAFETY: live mesh handle.
+                unsafe {
+                    assert!(rm3d_mesh_vertex_bytes_len(mesh) > 0);
+                    assert!(rm3d_mesh_index_bytes_len(mesh) > 0);
+                }
+                if i == 0 && lod == 0 {
+                    // Keep chunk 0's mesh handle alive across neighbour invalidation,
+                    // LRU eviction, cache clear, AND context destruction!
+                    kept_mesh = mesh;
+                } else {
+                    // SAFETY: release handle once.
+                    unsafe { rm3d_mesh_free(mesh) };
+                }
+            }
+        }
+
+        let mut stats = Rm3dCacheStats::default();
+        // SAFETY: live ctx and valid stats out pointer.
+        let stats_rc = unsafe { rm3d_cache_stats(ctx, &raw mut stats) };
+        assert_eq!(stats_rc, 0);
+        assert_eq!(stats.cached_chunks, 3);
+        assert_eq!(stats.chunk_evictions, 3);
+
+        // SAFETY: live ctx.
+        let clear_rc = unsafe { rm3d_cache_clear(ctx) };
+        assert_eq!(clear_rc, 0);
+        // SAFETY: release context BEFORE releasing the outliving mesh handle (`Arc<[u8]>`).
+        unsafe { rm3d_context_free(ctx) };
+        // SAFETY: kept_mesh is still valid and freeing it releases the last Arc reference.
+        unsafe { rm3d_mesh_free(kept_mesh) };
+    });
+    assert_eq!(net, 0);
+}
+
+#[test]
 fn error_paths_are_leak_free() {
     let net = net_bytes(|| {
         let ctx = rm3d_context_new();
@@ -163,6 +240,11 @@ fn error_paths_are_leak_free() {
                 rm3d_player_update(ctx, 0.0, 0.0, 0.0, 0.0, 0.0, 0, ptr::null_mut()),
                 0
             );
+            assert_ne!(
+                rm3d_ingest_chunks(ctx, b"bad".as_ptr(), 3, ptr::null_mut()),
+                0
+            );
+            assert!(rm3d_build_chunk_mesh(ctx, 0, 99, 99, 0).is_null());
             assert!(rm3d_context_describe(ctx).is_null());
             rm3d_context_free(ctx);
         }

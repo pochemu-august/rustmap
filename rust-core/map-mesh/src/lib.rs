@@ -1,8 +1,9 @@
-//! 3D mesh buffers for RustMap3D.
-//!
-//! Phase 0 provides the GPU-ready vertex format and an index-validated mesh buffer whose
-//! memory can be handed to OpenGL without copying. Surface meshing and LOD follow in Phase 1.
+//! 3D mesh buffers, LOD downsampling, and greedy hidden-face-culled surface meshing.
 
 pub mod buffer;
+pub mod lod;
+pub mod mesher;
 
 pub use buffer::{MeshBuffer, MeshError, VERTEX_STRIDE, Vertex, pack_rgba};
+pub use lod::{LodCell, LodGrid, LodLevel};
+pub use mesher::{MeshOptions, UnloadedBorderPolicy, build_surface_mesh};

@@ -31,6 +31,7 @@ name = "map-ffi"
 version = "0.1.0"
 dependencies = [
  "map-core",
+ "map-mesh",
 ]
 
 [[package]]
@@ -45,6 +46,7 @@ name = "map-mesh"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "map-core",
 ]
 
 [[package]]

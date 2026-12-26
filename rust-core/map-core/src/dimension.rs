@@ -24,7 +24,7 @@ impl HeightRange {
 /// One of the three vanilla dimensions.
 ///
 /// The numeric ids are part of the C ABI (see `map-ffi`) and must stay stable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum Dimension {
     /// `minecraft:overworld`.

@@ -6,11 +6,11 @@
 
 ---
 
-## Project Status — Phase 0 (Foundation & FFM Bridge)
+## Project Status — Phase 1 (Data Core, Surface Mesher & Cache)
 
-- [x] **Phase 0:** Monorepo scaffold, Rust workspace (`map-core`, `map-gen`, `map-mesh`, `map-ffi`), Fabric 1.21.4 mod, zero-leak C-ABI ↔ Java 22+ FFM bridge, bilingual docs, quality gates (`fmt`, `clippy`, `test`, `miri`, `mutants`, `gradlew build`).
-- [ ] **Phase 1:** Loaded chunk ingestion, Overworld 3D surface mesher, and chunk mesh caching.
-- [ ] **Phase 2:** In-game OpenGL 3D map screen (`M` key), zero-copy GPU buffer upload, player marker, and free 3D orbit/pan/zoom camera.
+- [x] **Phase 0:** Monorepo scaffold, Rust workspace (`map-core`, `map-gen`, `map-mesh`, `map-ffi`), Fabric 1.21.4 mod, zero-leak C-ABI ↔ Java 22+ FFM bridge, bilingual docs, quality gates.
+- [x] **Phase 1:** Compact `RM3B` paletted-section batch wire format, top-surface & Y-slice extractor, bounded LRU chunk & mesh caches with 4-neighbour dirty invalidation, greedy 3D surface mesher with cross-chunk hidden-face culling and 5 LOD levels (`Lod0`..=`Lod4`).
+- [ ] **Phase 2:** In-game OpenGL 3D map screen (`M` key), GPU buffer upload, player marker, and free 3D orbit/pan/zoom camera.
 - [ ] **Phase 3:** Dimension modes (The End islands, dynamic Y-slice mode for The Nether) and Day / Night lighting shaders.
 - [ ] **Phase 4:** Background multi-threaded speculative terrain generation from world seed with configurable radius and CPU/RAM budgets.
 - [ ] **Phase 5:** Final optimization, user guide, and GitHub Release.
@@ -21,18 +21,18 @@
 
 ```text
 rustmap3d/
-├── rust-core/             # Native Rust workspace
-│   ├── map-core/          # Coordinates, dimensions, height ranges, player pose
+├── rust-core/             # Native Rust workspace (100% safe Rust outside map-ffi)
+│   ├── map-core/          # Coordinates, dimensions, RM3B batch wire codec, surface slicer, LRU cache
 │   ├── map-gen/           # World seed parsing (Java hashCode parity) & SplitMix64 chunk seeding
-│   ├── map-mesh/          # GPU-ready 28-byte interleaved Vertex & validated MeshBuffer
-│   └── map-ffi/           # Panic-safe C-ABI cdylib with paired allocation/free & leak counter
+│   ├── map-mesh/          # 28-byte Vertex, LOD 0..4 downsampler, greedy hidden-face-culled 3D mesher
+│   └── map-ffi/           # Panic-safe C-ABI v2 cdylib with paired allocation/free & Arc mesh sharing
 ├── minecraft-mod/         # Fabric 1.21.4 client mod
-│   ├── src/main/          # Java 21 bytecode: Fabric entrypoint, keybindings, loader, API
+│   ├── src/main/          # Java 21 bytecode: LoadedChunkExtractor, ChunkBatchWriter, loader & API
 │   ├── src/ffm/           # Java 22 bytecode: finalized java.lang.foreign (JEP 454) bridge
-│   └── src/test/          # JUnit 5 end-to-end tests against the compiled native library
+│   └── src/test/          # JUnit 5 end-to-end FFM tests against the compiled native library
 └── docs/
-    ├── en/                # Architecture & FFI ABI specification (English)
-    └── ru/                # Архитектура и спецификация FFI ABI (Русский)
+    ├── en/                # Architecture & FFI ABI v2 specification (English)
+    └── ru/                # Архитектура и спецификация FFI ABI v2 (Русский)
 ```
 
 ---
@@ -75,7 +75,7 @@ cd minecraft-mod
 ## Documentation
 
 - [Architecture Overview](docs/en/architecture.md)
-- [C-ABI & Java FFM Contract](docs/en/ffi-abi.md)
+- [C-ABI v2 & Java FFM Contract](docs/en/ffi-abi.md)
 
 ## License
 
