@@ -1,0 +1,572 @@
+//! C-ABI bridge between the RustMap3D core and the Java 22+ Foreign Function & Memory API.
+//!
+//! # Contract
+//!
+//! * Every exported function is `extern "C"`, never unwinds (panics are caught and turned
+//!   into [`Rm3dStatus::Panic`] / null results) and validates all pointers for null.
+//! * **Ownership:** every object returned to Java has exactly one paired release function:
+//!   [`rm3d_context_new`] ↔ [`rm3d_context_free`], [`rm3d_context_describe`] ↔
+//!   [`rm3d_bytes_free`]. Passing null to a release function is a no-op.
+//!   [`rm3d_live_objects`] reports the number of objects not yet released, so leak tests
+//!   can run on both sides of the boundary.
+//! * Memory passed *in* by Java (strings, out-structs) is only borrowed for the duration of
+//!   the call and never retained.
+//! * An [`Rm3dContext`] is not thread-safe: the caller must serialise calls per context.
+//!
+//! See `docs/en/ffi-abi.md` for the full ABI description.
+
+#![allow(unsafe_code)] // This crate *is* the unsafe boundary; every block is documented.
+
+use core::{ptr, slice, str};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use map_core::{Dimension, PlayerState, PlayerSummary};
+
+/// Version of this ABI. Bumped on every incompatible change; checked by Java at load time.
+pub const ABI_VERSION: u32 = 1;
+
+/// Returned by [`rm3d_dimension_from_key`] for a well-formed but unknown key.
+pub const DIMENSION_UNKNOWN: i32 = -1;
+/// Returned by [`rm3d_dimension_from_key`] for null / oversized / non-UTF-8 input.
+pub const DIMENSION_INVALID_INPUT: i32 = -2;
+
+/// [`Rm3dPlayerInfo::flags`] bit: the player is inside the dimension's build height.
+pub const FLAG_IN_BUILD_RANGE: u32 = 0x0000_0001;
+
+/// Status codes returned by fallible functions.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rm3dStatus {
+    /// Success.
+    Ok = 0,
+    /// A required pointer argument was null.
+    NullPointer = 1,
+    /// An argument was out of range or not finite.
+    InvalidArgument = 2,
+    /// The dimension id is not known.
+    UnknownDimension = 3,
+    /// An internal panic was caught; the call had no effect.
+    Panic = 4,
+}
+
+/// Player information written by [`rm3d_player_update`]. 56 bytes, 4-byte aligned,
+/// no padding. Field order is part of the ABI.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Rm3dPlayerInfo {
+    /// Block X of the feet.
+    pub block_x: i32,
+    /// Block Y of the feet.
+    pub block_y: i32,
+    /// Block Z of the feet.
+    pub block_z: i32,
+    /// Chunk X.
+    pub chunk_x: i32,
+    /// Chunk Z.
+    pub chunk_z: i32,
+    /// Region X.
+    pub region_x: i32,
+    /// Region Z.
+    pub region_z: i32,
+    /// Chunk section index of the feet.
+    pub section_y: i32,
+    /// Facing id (0 south, 1 west, 2 north, 3 east).
+    pub facing: i32,
+    /// Dimension id (0 overworld, 1 nether, 2 end).
+    pub dimension: i32,
+    /// Bit set of `FLAG_*` constants.
+    pub flags: u32,
+    /// Number of successful updates on this context (wrapping).
+    pub update_count: u32,
+    /// Yaw normalised to `[0, 360)`.
+    pub yaw: f32,
+    /// Pitch clamped to `[-90, 90]`.
+    pub pitch: f32,
+}
+
+const _: () = assert!(size_of::<Rm3dPlayerInfo>() == 56);
+const _: () = assert!(align_of::<Rm3dPlayerInfo>() == 4);
+
+impl Rm3dPlayerInfo {
+    fn from_summary(s: &PlayerSummary, update_count: u32) -> Self {
+        Self {
+            block_x: s.block.x,
+            block_y: s.block.y,
+            block_z: s.block.z,
+            chunk_x: s.chunk.x,
+            chunk_z: s.chunk.z,
+            region_x: s.region.x,
+            region_z: s.region.z,
+            section_y: s.section_y,
+            facing: s.facing.id(),
+            dimension: s.dimension.id(),
+            flags: if s.in_build_range {
+                FLAG_IN_BUILD_RANGE
+            } else {
+                0
+            },
+            update_count,
+            yaw: s.yaw,
+            pitch: s.pitch,
+        }
+    }
+}
+
+/// Opaque per-session state owned by Java through a raw pointer.
+#[derive(Debug, Default)]
+pub struct Rm3dContext {
+    last: Option<PlayerSummary>,
+    updates: u32,
+}
+
+/// Opaque, immutable byte buffer owned by Java until [`rm3d_bytes_free`].
+#[derive(Debug)]
+pub struct Rm3dBytes {
+    data: Box<[u8]>,
+}
+
+static LIVE_OBJECTS: AtomicU64 = AtomicU64::new(0);
+
+fn track_alloc() {
+    LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn track_free() {
+    LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Runs `f`, converting a panic into `on_panic` so that no unwind crosses the C boundary.
+fn guard<R>(on_panic: R, f: impl FnOnce() -> R) -> R {
+    panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or(on_panic)
+}
+
+fn into_bytes_handle(data: Vec<u8>) -> *mut Rm3dBytes {
+    track_alloc();
+    Box::into_raw(Box::new(Rm3dBytes {
+        data: data.into_boxed_slice(),
+    }))
+}
+
+fn describe(s: &PlayerSummary, updates: u32) -> String {
+    format!(
+        "[{}] block ({}, {}, {}) chunk ({}, {}) region ({}, {}) section {} facing {} \
+         yaw {:.1} pitch {:.1} updates {}",
+        s.dimension.key(),
+        s.block.x,
+        s.block.y,
+        s.block.z,
+        s.chunk.x,
+        s.chunk.z,
+        s.region.x,
+        s.region.z,
+        s.section_y,
+        s.facing.name(),
+        s.yaw,
+        s.pitch,
+        updates
+    )
+}
+
+/// Returns [`ABI_VERSION`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rm3d_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Number of objects handed out to the caller and not yet released (diagnostics/leak tests).
+#[unsafe(no_mangle)]
+pub extern "C" fn rm3d_live_objects() -> u64 {
+    LIVE_OBJECTS.load(Ordering::Relaxed)
+}
+
+/// Creates a new context. Release with [`rm3d_context_free`]. Returns null on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn rm3d_context_new() -> *mut Rm3dContext {
+    guard(ptr::null_mut(), || {
+        track_alloc();
+        Box::into_raw(Box::new(Rm3dContext::default()))
+    })
+}
+
+/// Releases a context. Null is a no-op.
+///
+/// # Safety
+///
+/// `ctx` must be null or a pointer returned by [`rm3d_context_new`] that has not been
+/// released yet. It must not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_context_free(ctx: *mut Rm3dContext) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: per the contract `ctx` came from `Box::into_raw` in `rm3d_context_new` and
+    // ownership is transferred back exactly once.
+    drop(unsafe { Box::from_raw(ctx) });
+    track_free();
+}
+
+/// Feeds the current player pose into the context and writes derived info to `out`.
+///
+/// Returns an [`Rm3dStatus`] code. On any error the context and `*out` are left unchanged.
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context not used concurrently from another thread.
+/// `out` must be null or valid for writing one [`Rm3dPlayerInfo`] (no alignment required).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rm3d_player_update(
+    ctx: *mut Rm3dContext,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    dimension: i32,
+    out: *mut Rm3dPlayerInfo,
+) -> i32 {
+    let status = guard(Rm3dStatus::Panic, || {
+        // SAFETY: per the contract `ctx` is null or a live, exclusively accessed context.
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return Rm3dStatus::NullPointer;
+        };
+        if out.is_null() {
+            return Rm3dStatus::NullPointer;
+        }
+        let Some(dimension) = Dimension::from_id(dimension) else {
+            return Rm3dStatus::UnknownDimension;
+        };
+        let state = PlayerState {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            dimension,
+        };
+        let Ok(summary) = state.summarize() else {
+            return Rm3dStatus::InvalidArgument;
+        };
+        ctx.updates = ctx.updates.wrapping_add(1);
+        ctx.last = Some(summary);
+        let info = Rm3dPlayerInfo::from_summary(&summary, ctx.updates);
+        // SAFETY: `out` is non-null and, per the contract, valid for an unaligned write.
+        unsafe { out.write_unaligned(info) };
+        Rm3dStatus::Ok
+    });
+    status as i32
+}
+
+/// Maps a dimension registry key (UTF-8, not NUL-terminated) to its id.
+///
+/// Returns the id (`>= 0`), [`DIMENSION_UNKNOWN`] or [`DIMENSION_INVALID_INPUT`].
+///
+/// # Safety
+///
+/// `key` must be null or valid for reading `len` bytes for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_dimension_from_key(key: *const u8, len: usize) -> i32 {
+    guard(DIMENSION_INVALID_INPUT, || {
+        if key.is_null() || isize::try_from(len).is_err() {
+            return DIMENSION_INVALID_INPUT;
+        }
+        // SAFETY: non-null, `len <= isize::MAX`, and the caller guarantees `len` readable
+        // bytes that stay valid and unmodified during this call.
+        let bytes = unsafe { slice::from_raw_parts(key, len) };
+        match str::from_utf8(bytes) {
+            Ok(text) => Dimension::from_key(text).map_or(DIMENSION_UNKNOWN, Dimension::id),
+            Err(_) => DIMENSION_INVALID_INPUT,
+        }
+    })
+}
+
+/// Returns a human-readable UTF-8 summary of the last successful update, or null if there
+/// was none (or `ctx` is null). Release with [`rm3d_bytes_free`].
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context not mutated concurrently.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_context_describe(ctx: *const Rm3dContext) -> *mut Rm3dBytes {
+    guard(ptr::null_mut(), || {
+        // SAFETY: per the contract `ctx` is null or a live context.
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        match &ctx.last {
+            Some(summary) => into_bytes_handle(describe(summary, ctx.updates).into_bytes()),
+            None => ptr::null_mut(),
+        }
+    })
+}
+
+/// Pointer to the first byte of a buffer (null for a null handle). Valid until freed.
+///
+/// # Safety
+///
+/// `bytes` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_bytes_ptr(bytes: *const Rm3dBytes) -> *const u8 {
+    // SAFETY: per the contract `bytes` is null or a live handle.
+    match unsafe { bytes.as_ref() } {
+        Some(b) => b.data.as_ptr(),
+        None => ptr::null(),
+    }
+}
+
+/// Length of a buffer in bytes (0 for a null handle).
+///
+/// # Safety
+///
+/// `bytes` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_bytes_len(bytes: *const Rm3dBytes) -> usize {
+    // SAFETY: per the contract `bytes` is null or a live handle.
+    unsafe { bytes.as_ref() }.map_or(0, |b| b.data.len())
+}
+
+/// Releases a buffer. Null is a no-op.
+///
+/// # Safety
+///
+/// `bytes` must be null or a handle that has not been released yet; neither it nor the
+/// pointer from [`rm3d_bytes_ptr`] may be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_bytes_free(bytes: *mut Rm3dBytes) {
+    if bytes.is_null() {
+        return;
+    }
+    // SAFETY: per the contract `bytes` came from `Box::into_raw` in `into_bytes_handle`
+    // and ownership is transferred back exactly once.
+    drop(unsafe { Box::from_raw(bytes) });
+    track_free();
+}
+
+#[cfg(test)]
+#[allow(clippy::float_cmp)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serialises tests that observe the global live-object counter.
+    static COUNTER_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock() -> MutexGuard<'static, ()> {
+        COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn update(ctx: *mut Rm3dContext, x: f64, dim: i32, out: &mut Rm3dPlayerInfo) -> i32 {
+        // SAFETY: test passes a live context and a valid out pointer (or null on purpose).
+        unsafe { rm3d_player_update(ctx, x, 64.0, -20.0, 90.0, 10.0, dim, out) }
+    }
+
+    fn read_bytes(handle: *const Rm3dBytes) -> String {
+        // SAFETY: handle is live; ptr/len describe its initialised buffer.
+        unsafe {
+            let p = rm3d_bytes_ptr(handle);
+            let len = rm3d_bytes_len(handle);
+            String::from_utf8(slice::from_raw_parts(p, len).to_vec()).unwrap()
+        }
+    }
+
+    #[test]
+    fn abi_version_and_constants_are_pinned() {
+        assert_eq!(ABI_VERSION, 1);
+        assert_eq!(rm3d_abi_version(), 1);
+        assert_eq!(DIMENSION_UNKNOWN, -1);
+        assert_eq!(DIMENSION_INVALID_INPUT, -2);
+        assert_eq!(FLAG_IN_BUILD_RANGE, 1);
+    }
+
+    #[test]
+    fn context_lifecycle_tracks_live_objects() {
+        let _g = lock();
+        let before = rm3d_live_objects();
+        let ctx = rm3d_context_new();
+        assert!(!ctx.is_null());
+        assert_eq!(rm3d_live_objects(), before + 1);
+        // SAFETY: ctx is live and released exactly once.
+        unsafe { rm3d_context_free(ctx) };
+        assert_eq!(rm3d_live_objects(), before);
+        // SAFETY: null is explicitly allowed.
+        unsafe { rm3d_context_free(ptr::null_mut()) };
+        assert_eq!(rm3d_live_objects(), before);
+    }
+
+    #[test]
+    fn player_update_writes_info() {
+        let _g = lock();
+        let ctx = rm3d_context_new();
+        let mut out = Rm3dPlayerInfo::default();
+        assert_eq!(update(ctx, 100.5, 0, &mut out), Rm3dStatus::Ok as i32);
+        let expected = Rm3dPlayerInfo {
+            block_x: 100,
+            block_y: 64,
+            block_z: -20,
+            chunk_x: 6,
+            chunk_z: -2,
+            region_x: 0,
+            region_z: -1,
+            section_y: 4,
+            facing: 1,
+            dimension: 0,
+            flags: FLAG_IN_BUILD_RANGE,
+            update_count: 1,
+            yaw: 90.0,
+            pitch: 10.0,
+        };
+        assert_eq!(out, expected);
+        assert_eq!(update(ctx, 100.5, 0, &mut out), 0);
+        assert_eq!(out.update_count, 2);
+        // SAFETY: ctx is live and released exactly once.
+        unsafe { rm3d_context_free(ctx) };
+    }
+
+    #[test]
+    fn player_update_flags_outside_build_range() {
+        let _g = lock();
+        let ctx = rm3d_context_new();
+        let mut out = Rm3dPlayerInfo::default();
+        // SAFETY: live ctx, valid out.
+        let status = unsafe { rm3d_player_update(ctx, 0.0, 300.0, 0.0, 0.0, 0.0, 1, &raw mut out) };
+        assert_eq!(status, 0);
+        assert_eq!(out.flags, 0);
+        assert_eq!(out.dimension, 1);
+        // SAFETY: ctx is live and released exactly once.
+        unsafe { rm3d_context_free(ctx) };
+    }
+
+    #[test]
+    fn player_update_errors_leave_state_untouched() {
+        let _g = lock();
+        let ctx = rm3d_context_new();
+        let mut out = Rm3dPlayerInfo::default();
+        assert_eq!(
+            update(ptr::null_mut(), 0.0, 0, &mut out),
+            Rm3dStatus::NullPointer as i32
+        );
+        // SAFETY: deliberately null out pointer.
+        let null_out =
+            unsafe { rm3d_player_update(ctx, 0.0, 0.0, 0.0, 0.0, 0.0, 0, ptr::null_mut()) };
+        assert_eq!(null_out, Rm3dStatus::NullPointer as i32);
+        assert_eq!(
+            update(ctx, 0.0, 7, &mut out),
+            Rm3dStatus::UnknownDimension as i32
+        );
+        assert_eq!(
+            update(ctx, f64::NAN, 0, &mut out),
+            Rm3dStatus::InvalidArgument as i32
+        );
+        assert_eq!(out, Rm3dPlayerInfo::default());
+        // SAFETY: live ctx.
+        assert!(unsafe { rm3d_context_describe(ctx) }.is_null());
+        assert_eq!(update(ctx, 0.0, 0, &mut out), 0);
+        assert_eq!(out.update_count, 1, "failed calls must not count");
+        // SAFETY: ctx is live and released exactly once.
+        unsafe { rm3d_context_free(ctx) };
+    }
+
+    #[test]
+    fn player_update_accepts_unaligned_out() {
+        let _g = lock();
+        let ctx = rm3d_context_new();
+        let mut storage = [0u8; size_of::<Rm3dPlayerInfo>() + 1];
+        // Deliberately misaligned: the ABI promises unaligned writes are fine.
+        #[allow(clippy::cast_ptr_alignment)]
+        let out = storage[1..].as_mut_ptr().cast::<Rm3dPlayerInfo>();
+        // SAFETY: `out` points to 56 writable bytes; the function performs unaligned writes.
+        let status = unsafe { rm3d_player_update(ctx, 1.0, 2.0, 3.0, 0.0, 0.0, 2, out) };
+        assert_eq!(status, 0);
+        // SAFETY: just written by the call above.
+        let info = unsafe { out.read_unaligned() };
+        assert_eq!(
+            (info.block_x, info.block_y, info.block_z, info.dimension),
+            (1, 2, 3, 2)
+        );
+        // SAFETY: ctx is live and released exactly once.
+        unsafe { rm3d_context_free(ctx) };
+    }
+
+    #[test]
+    fn describe_returns_owned_utf8() {
+        let _g = lock();
+        let ctx = rm3d_context_new();
+        let mut out = Rm3dPlayerInfo::default();
+        assert_eq!(update(ctx, -0.5, 0, &mut out), 0);
+        let before = rm3d_live_objects();
+        // SAFETY: live ctx.
+        let handle = unsafe { rm3d_context_describe(ctx) };
+        assert!(!handle.is_null());
+        assert_eq!(rm3d_live_objects(), before + 1);
+        assert_eq!(
+            read_bytes(handle),
+            "[minecraft:overworld] block (-1, 64, -20) chunk (-1, -2) region (-1, -1) \
+             section 4 facing west yaw 90.0 pitch 10.0 updates 1"
+        );
+        // SAFETY: handle is live and released exactly once.
+        unsafe { rm3d_bytes_free(handle) };
+        assert_eq!(rm3d_live_objects(), before);
+        // SAFETY: ctx is live and released exactly once.
+        unsafe { rm3d_context_free(ctx) };
+    }
+
+    #[test]
+    fn bytes_functions_accept_null() {
+        let _g = lock();
+        let before = rm3d_live_objects();
+        // SAFETY: null handles are explicitly allowed.
+        unsafe {
+            assert!(rm3d_bytes_ptr(ptr::null()).is_null());
+            assert_eq!(rm3d_bytes_len(ptr::null()), 0);
+            rm3d_bytes_free(ptr::null_mut());
+            assert!(rm3d_context_describe(ptr::null()).is_null());
+        }
+        assert_eq!(rm3d_live_objects(), before);
+    }
+
+    #[test]
+    fn empty_bytes_handle() {
+        let _g = lock();
+        let h = into_bytes_handle(Vec::new());
+        // SAFETY: live handle.
+        unsafe {
+            assert!(!rm3d_bytes_ptr(h).is_null());
+            assert_eq!(rm3d_bytes_len(h), 0);
+            rm3d_bytes_free(h);
+        }
+    }
+
+    #[test]
+    fn dimension_from_key() {
+        let call = |s: &[u8]| {
+            // SAFETY: slice is valid for its length.
+            unsafe { rm3d_dimension_from_key(s.as_ptr(), s.len()) }
+        };
+        assert_eq!(call(b"minecraft:overworld"), 0);
+        assert_eq!(call(b"minecraft:the_nether"), 1);
+        assert_eq!(call(b"minecraft:the_end"), 2);
+        assert_eq!(call(b"the_end"), 2);
+        assert_eq!(call(b"mymod:moon"), DIMENSION_UNKNOWN);
+        assert_eq!(call(b""), DIMENSION_UNKNOWN);
+        assert_eq!(call(&[0xFF, 0xFE]), DIMENSION_INVALID_INPUT);
+        // SAFETY: null pointer is explicitly handled.
+        let null_key = unsafe { rm3d_dimension_from_key(ptr::null(), 3) };
+        assert_eq!(null_key, DIMENSION_INVALID_INPUT);
+        // SAFETY: an oversized length is rejected before the pointer is dereferenced.
+        let huge = unsafe { rm3d_dimension_from_key(b"x".as_ptr(), usize::MAX) };
+        assert_eq!(huge, DIMENSION_INVALID_INPUT);
+    }
+
+    #[test]
+    fn guard_converts_panics() {
+        assert_eq!(guard(7, || 1), 1);
+        let prev = panic::take_hook();
+        panic::set_hook(Box::new(|_| {}));
+        let r = guard(7, || -> i32 { panic!("boom") });
+        panic::set_hook(prev);
+        assert_eq!(r, 7);
+    }
+}

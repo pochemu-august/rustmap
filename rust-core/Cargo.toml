@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["map-core", "map-gen", "map-mesh", "map-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/pochemu-august/rustmap3d"
+authors = ["pochemu-august"]
+
+[workspace.dependencies]
+map-core = { path = "map-core" }
+bytemuck = { version = "1", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+# Pure value-returning helpers are pervasive; annotating each with #[must_use] adds noise.
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

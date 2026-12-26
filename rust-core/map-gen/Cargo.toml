@@ -1,0 +1,15 @@
+[package]
+name = "map-gen"
+description = "Deterministic, seed-based speculative terrain generation for RustMap3D."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+map-core.workspace = true
+
+[lints]
+workspace = true

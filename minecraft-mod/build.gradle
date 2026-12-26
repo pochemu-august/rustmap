@@ -1,0 +1,134 @@
+plugins {
+	id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+	archivesName = project.archives_base_name
+}
+
+// ---------------------------------------------------------------------------
+// Source sets
+//   main : Java 21 bytecode (Minecraft 1.21.4 baseline). No java.lang.foreign usage.
+//   ffm  : Java 22 bytecode. The only code touching the finalized FFM API (JEP 454);
+//          loaded reflectively by main only when running on Java 22+.
+// ---------------------------------------------------------------------------
+sourceSets {
+	ffm {
+		compileClasspath += sourceSets.main.output
+		runtimeClasspath += sourceSets.main.output
+	}
+	main {
+		runtimeClasspath += sourceSets.ffm.output
+	}
+	test {
+		compileClasspath += sourceSets.ffm.output
+		runtimeClasspath += sourceSets.ffm.output
+	}
+}
+
+loom {
+	mods {
+		"rustmap3d" {
+			sourceSet sourceSets.main
+			sourceSet sourceSets.ffm
+		}
+	}
+	runs {
+		client {
+			vmArg '--enable-native-access=ALL-UNNAMED'
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	mappings loom.officialMojangMappings()
+	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+	testImplementation platform("org.junit:junit-bom:${project.junit_version}")
+	testImplementation 'org.junit.jupiter:junit-jupiter'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+// ---------------------------------------------------------------------------
+// Native core (Rust, ../rust-core) build & packaging
+// ---------------------------------------------------------------------------
+def osName = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def osArch = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
+def nativeOs = osName.contains('win') ? 'windows' : (osName.contains('mac') ? 'macos' : 'linux')
+def nativeArch = (osArch in ['amd64', 'x86_64']) ? 'x86_64' : ((osArch in ['aarch64', 'arm64']) ? 'aarch64' : osArch)
+def nativePlatform = "${nativeOs}-${nativeArch}"
+def nativeFileName = nativeOs == 'windows' ? 'rustmap3d_native.dll'
+		: (nativeOs == 'macos' ? 'librustmap3d_native.dylib' : 'librustmap3d_native.so')
+def rustDir = layout.projectDirectory.dir('../rust-core')
+def nativeLibFile = rustDir.file("target/release/${nativeFileName}")
+def licenseFile = layout.projectDirectory.file('../LICENSE')
+
+def cargoBuild = tasks.register('cargoBuild', Exec) {
+	group = 'rust'
+	description = 'Builds the native core (map-ffi) in release mode.'
+	workingDir = rustDir.asFile
+	commandLine 'cargo', 'build', '--release', '--locked', '-p', 'map-ffi'
+	inputs.files(fileTree(rustDir) {
+		include '**/*.rs', '**/Cargo.toml', 'Cargo.lock'
+		exclude 'target/**'
+	})
+	outputs.file(nativeLibFile)
+}
+
+processResources {
+	def version = project.version
+	inputs.property 'version', version
+	filesMatching('fabric.mod.json') {
+		expand 'version': version
+	}
+	from(cargoBuild) {
+		into "natives/${nativePlatform}"
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Java compilation
+// ---------------------------------------------------------------------------
+tasks.withType(JavaCompile).configureEach {
+	options.encoding = 'UTF-8'
+	options.compilerArgs += ['-Xlint:all', '-Xlint:-processing', '-Xlint:-serial', '-Werror']
+	options.release = (name in ['compileFfmJava', 'compileTestJava']) ? 22 : 21
+}
+
+java {
+	withSourcesJar()
+	sourceCompatibility = JavaVersion.VERSION_21
+	targetCompatibility = JavaVersion.VERSION_21
+}
+
+jar {
+	from sourceSets.ffm.output
+	def projectName = project.name
+	inputs.property 'projectName', projectName
+	from(licenseFile) {
+		rename { "${it}_${projectName}" }
+	}
+}
+
+sourcesJar {
+	from sourceSets.ffm.allSource
+}
+
+// ---------------------------------------------------------------------------
+// Tests: exercise the real native library through the FFM bridge.
+// ---------------------------------------------------------------------------
+test {
+	useJUnitPlatform()
+	dependsOn cargoBuild
+	systemProperty 'rustmap3d.test.nativeLib', nativeLibFile.asFile.absolutePath
+	jvmArgs '--enable-native-access=ALL-UNNAMED'
+	testLogging {
+		events 'passed', 'skipped', 'failed'
+		exceptionFormat = 'full'
+	}
+}

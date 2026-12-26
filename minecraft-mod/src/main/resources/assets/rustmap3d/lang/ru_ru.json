@@ -1,0 +1,7 @@
+{
+	"category.rustmap3d.main": "RustMap3D",
+	"key.rustmap3d.open_map": "Открыть 3D-карту мира",
+	"message.rustmap3d.java22_required": "[RustMap3D] Для нативного FFM-моста требуется Java 22+ (текущая версия: Java %s). Карта отключена.",
+	"message.rustmap3d.native_unavailable": "[RustMap3D] Нативное ядро недоступно: %s",
+	"message.rustmap3d.sync_status": "[RustMap3D] %s"
+}

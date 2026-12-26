@@ -1,0 +1,20 @@
+[package]
+name = "map-ffi"
+description = "Thin, safe C-ABI bridge between the RustMap3D core and the Java FFM API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "rustmap3d_native"
+# cdylib: loaded by Java via SymbolLookup.libraryLookup; rlib: used by Rust tests and Miri.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+map-core.workspace = true
+
+[lints]
+workspace = true

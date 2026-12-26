@@ -1,0 +1,36 @@
+# --- Rust ---
+/rust-core/target/
+**/*.rs.bk
+/rust-core/mutants.out*/
+mutants.out*/
+
+# --- Gradle / Java ---
+.gradle/
+build/
+out/
+/minecraft-mod/run/
+/minecraft-mod/remappedSrc/
+*.class
+!minecraft-mod/gradle/wrapper/gradle-wrapper.jar
+
+# --- IDEs ---
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.vs/
+.project
+.classpath
+.settings/
+bin/
+*.swp
+*~
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs ---
+*.log

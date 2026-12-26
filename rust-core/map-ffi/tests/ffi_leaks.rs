@@ -1,0 +1,171 @@
+//! Byte-exact leak tests for the C ABI.
+//!
+//! A counting global allocator tracks, per thread, the net number of heap bytes allocated.
+//! Every create/release pair exposed to Java must return that number to exactly zero.
+//!
+//! Under Miri the counting allocator is disabled: Miri executes the real `System`
+//! allocator code when it is wrapped, and std's Windows implementation reads its
+//! over-alignment header outside the pointer's provenance, which Stacked Borrows flags.
+//! Miri performs its own, stricter leak check instead (any allocation still live at exit
+//! fails the run), and still checks every code path below for UB.
+
+#![allow(unsafe_code)]
+
+use std::ptr;
+
+use rustmap3d_native::{
+    Rm3dPlayerInfo, rm3d_bytes_free, rm3d_bytes_len, rm3d_bytes_ptr, rm3d_context_describe,
+    rm3d_context_free, rm3d_context_new, rm3d_dimension_from_key, rm3d_player_update,
+};
+
+#[cfg(not(miri))]
+mod alloc_tracker {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NET_BYTES: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn adjust(delta: isize) {
+        // `try_with` because the allocator may run during thread-local destruction.
+        let _ = NET_BYTES.try_with(|c| c.set(c.get() + delta));
+    }
+
+    #[allow(clippy::cast_possible_wrap)]
+    fn signed(n: usize) -> isize {
+        n as isize
+    }
+
+    pub struct CountingAlloc;
+
+    // SAFETY: forwards every request to `System` unchanged; only bookkeeping is added.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: same contract as the caller's.
+            let p = unsafe { System.alloc(layout) };
+            if !p.is_null() {
+                adjust(signed(layout.size()));
+            }
+            p
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            // SAFETY: same contract as the caller's.
+            unsafe { System.dealloc(p, layout) };
+            adjust(-signed(layout.size()));
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: same contract as the caller's.
+            let q = unsafe { System.realloc(p, layout, new_size) };
+            if !q.is_null() {
+                adjust(signed(new_size) - signed(layout.size()));
+            }
+            q
+        }
+    }
+
+    pub fn net_bytes(f: impl FnOnce()) -> isize {
+        let before = NET_BYTES.with(Cell::get);
+        f();
+        NET_BYTES.with(Cell::get) - before
+    }
+}
+
+#[cfg(not(miri))]
+#[global_allocator]
+static GLOBAL: alloc_tracker::CountingAlloc = alloc_tracker::CountingAlloc;
+
+/// Net heap bytes allocated (and not freed) on this thread while running `f`.
+/// Under Miri, returns `0` and relies on Miri's built-in leak detector at process exit.
+fn net_bytes(f: impl FnOnce()) -> isize {
+    #[cfg(not(miri))]
+    {
+        alloc_tracker::net_bytes(f)
+    }
+    #[cfg(miri)]
+    {
+        f();
+        0
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "counting allocator is disabled under Miri")]
+fn counting_allocator_detects_leaks() {
+    let mut kept = None;
+    let leaked = net_bytes(|| kept = Some(vec![0u8; 100]));
+    assert_eq!(leaked, 100);
+    drop(kept);
+}
+
+#[test]
+fn context_new_free_is_leak_free() {
+    assert_eq!(
+        net_bytes(|| {
+            let ctx = rm3d_context_new();
+            assert!(!ctx.is_null());
+            // SAFETY: live ctx released exactly once.
+            unsafe { rm3d_context_free(ctx) };
+        }),
+        0
+    );
+}
+
+#[test]
+fn full_session_is_leak_free() {
+    let net = net_bytes(|| {
+        let ctx = rm3d_context_new();
+        let mut info = Rm3dPlayerInfo::default();
+        for i in 0..64 {
+            let x = f64::from(i) * 17.25 - 300.0;
+            // SAFETY: live ctx, valid out pointer.
+            let status =
+                unsafe { rm3d_player_update(ctx, x, 70.0, -x, 12.0, -3.0, i % 3, &raw mut info) };
+            assert_eq!(status, 0);
+            // SAFETY: live ctx.
+            let handle = unsafe { rm3d_context_describe(ctx) };
+            assert!(!handle.is_null());
+            // SAFETY: live handle; released exactly once below.
+            unsafe {
+                assert!(rm3d_bytes_len(handle) > 0);
+                assert!(!rm3d_bytes_ptr(handle).is_null());
+                rm3d_bytes_free(handle);
+            }
+        }
+        let key = b"minecraft:the_end";
+        // SAFETY: valid slice.
+        let id = unsafe { rm3d_dimension_from_key(key.as_ptr(), key.len()) };
+        assert_eq!(id, 2);
+        // SAFETY: live ctx released exactly once.
+        unsafe { rm3d_context_free(ctx) };
+    });
+    assert_eq!(net, 0);
+}
+
+#[test]
+fn error_paths_are_leak_free() {
+    let net = net_bytes(|| {
+        let ctx = rm3d_context_new();
+        let mut info = Rm3dPlayerInfo::default();
+        // SAFETY: live ctx; invalid arguments are rejected without side effects.
+        unsafe {
+            assert_ne!(
+                rm3d_player_update(ctx, f64::NAN, 0.0, 0.0, 0.0, 0.0, 0, &raw mut info),
+                0
+            );
+            assert_ne!(
+                rm3d_player_update(ctx, 0.0, 0.0, 0.0, 0.0, 0.0, 9, &raw mut info),
+                0
+            );
+            assert_ne!(
+                rm3d_player_update(ctx, 0.0, 0.0, 0.0, 0.0, 0.0, 0, ptr::null_mut()),
+                0
+            );
+            assert!(rm3d_context_describe(ctx).is_null());
+            rm3d_context_free(ctx);
+        }
+    });
+    assert_eq!(net, 0);
+}
