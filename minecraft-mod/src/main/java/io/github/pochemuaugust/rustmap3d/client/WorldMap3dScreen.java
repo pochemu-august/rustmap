@@ -25,6 +25,8 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Fullscreen interactive 2D / 3D world map overlay (opened and closed via {@code M}).
@@ -42,6 +44,7 @@ import net.minecraft.network.chat.Component;
  */
 @Environment(EnvType.CLIENT)
 public final class WorldMap3dScreen extends Screen {
+    private static final Logger LOGGER = LoggerFactory.getLogger(RustMap3dClient.MOD_ID);
     private static final double ORBIT_SENSITIVITY_DEG_PER_PX = 0.42;
     private static final double KEY_PAN_BLOCKS_PER_SEC_FACTOR = 1.15;
     private static final double KEY_ZOOM_PER_SEC = 2.4;
@@ -64,6 +67,7 @@ public final class WorldMap3dScreen extends Screen {
     private OptionalLong activeSeed;
     private double lastGuiBlocksPerPixel = 1.0;
     private long lastFrameNanos;
+    private String lastRenderErrorKey = "";
 
     private Button modeButton;
     private Button radiusButton;
@@ -188,32 +192,41 @@ public final class WorldMap3dScreen extends Screen {
         this.bridge.updateSpeculative(dimId, camChunkX, camChunkZ, specBudget);
 
         // 1. Render either 2D top-down map or 3D RenderPearl scene onto the GUI.
-        if (this.mode2d) {
-            this.lastGuiBlocksPerPixel = this.map2dRenderer.render2d(
-                    guiGraphics,
-                    this.bridge,
-                    this.camera,
-                    dimId,
-                    this.width,
-                    this.height
-            );
-            draw2dPlayerMarker(guiGraphics, px, pz, pYaw);
-        } else {
-            Window window = mc.getWindow();
-            this.map3dRenderer.renderScene(
-                    guiGraphics,
-                    this.bridge,
-                    this.camera,
-                    dimId,
-                    px,
-                    py,
-                    pz,
-                    pYaw,
-                    this.width,
-                    this.height,
-                    window.getWidth(),
-                    window.getHeight()
-            );
+        try {
+            if (this.mode2d) {
+                this.lastGuiBlocksPerPixel = this.map2dRenderer.render2d(
+                        guiGraphics,
+                        this.bridge,
+                        this.camera,
+                        dimId,
+                        this.width,
+                        this.height
+                );
+                draw2dPlayerMarker(guiGraphics, px, pz, pYaw);
+            } else {
+                Window window = mc.getWindow();
+                this.map3dRenderer.renderScene(
+                        guiGraphics,
+                        this.bridge,
+                        this.camera,
+                        dimId,
+                        px,
+                        py,
+                        pz,
+                        pYaw,
+                        this.width,
+                        this.height,
+                        window.getWidth(),
+                        window.getHeight()
+                );
+            }
+            this.lastRenderErrorKey = "";
+        } catch (Throwable t) {
+            String errKey = this.mode2d + ":" + t.getClass().getName() + ":" + t.getMessage();
+            if (!errKey.equals(this.lastRenderErrorKey)) {
+                this.lastRenderErrorKey = errKey;
+                LOGGER.error("RustMap3D render failed (mode2d={})", this.mode2d, t);
+            }
         }
 
         // 2. Render HUD bars and interactive widgets (Mode / Radius / Seed).

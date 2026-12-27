@@ -262,6 +262,7 @@ public final class Map3dRenderer implements AutoCloseable {
         }
 
         // 4. Composite offscreen 3D map onto GUI using standard Blaze3D blit.
+        // NOTE: GuiGraphicsExtractor.blit parameter order is (x0, y0, x1, y1, u0, u1, v0, v1)!
         // OpenGL framebuffers have bottom-left origin while Vulkan render targets have top-left origin.
         float v0 = zZeroToOne ? 0.0f : 1.0f;
         float v1 = zZeroToOne ? 1.0f : 0.0f;
@@ -273,8 +274,8 @@ public final class Map3dRenderer implements AutoCloseable {
                 Math.max(1, guiWidth),
                 Math.max(1, guiHeight),
                 0.0f,
-                v0,
                 1.0f,
+                v0,
                 v1
         );
     }

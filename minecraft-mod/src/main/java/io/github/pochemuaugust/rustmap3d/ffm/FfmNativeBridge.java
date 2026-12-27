@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Java 25+ Foreign Function &amp; Memory (FFM) implementation of {@link NativeBridge} (ABI v4).
@@ -49,6 +50,18 @@ public final class FfmNativeBridge implements NativeBridge {
 
     private static final ByteBuffer EMPTY_DIRECT_BUFFER =
             ByteBuffer.allocateDirect(0).order(ByteOrder.nativeOrder());
+
+    /**
+     * Process-lifetime cache of loaded native libraries.
+     *
+     * <p>Because {@code rustmap3d_native} hosts a global {@code rayon} worker thread pool, calling
+     * {@code FreeLibrary}/{@code dlclose} while worker threads are parked causes an access
+     * violation on Windows/Linux. Keeping the library mapping in {@link Arena#global()} while
+     * still freeing each {@code Rm3dContext} and per-instance scratch {@link Arena} in
+     * {@link #close()} guarantees both zero leaks and crash-free shutdown.
+     */
+    private static final ConcurrentHashMap<Path, SymbolLookup> LOADED_LIBRARIES =
+            new ConcurrentHashMap<>();
 
     /** Exact C layout of {@code Rm3dPlayerInfo} (56 bytes, 4-byte aligned, no padding). */
     private static final StructLayout PLAYER_INFO_LAYOUT = MemoryLayout.structLayout(
@@ -180,8 +193,8 @@ public final class FfmNativeBridge implements NativeBridge {
         boolean success = false;
         try {
             Linker linker = Linker.nativeLinker();
-            // SAFETY: `libraryPath` is our own validated native binary whose lifetime is tied to `initArena`.
-            SymbolLookup lookup = SymbolLookup.libraryLookup(libraryPath, initArena);
+            Path canonicalPath = libraryPath.toAbsolutePath().normalize();
+            SymbolLookup lookup = LOADED_LIBRARIES.computeIfAbsent(canonicalPath, FfmNativeBridge::loadLibraryGlobal);
 
             this.fnAbiVersion = downcall(linker, lookup, "rm3d_abi_version",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT));
@@ -851,6 +864,13 @@ public final class FfmNativeBridge implements NativeBridge {
         } catch (Throwable t) {
             throw new NativeBridgeException("rm3d_context_new invocation failed", t);
         }
+    }
+
+    @SuppressWarnings("restricted")
+    private static SymbolLookup loadLibraryGlobal(Path path) {
+        // SAFETY: `path` is our own validated native binary; Arena.global() prevents unloading
+        // the library while rayon's global worker pool threads are still alive.
+        return SymbolLookup.libraryLookup(path, Arena.global());
     }
 
     @SuppressWarnings("restricted")
