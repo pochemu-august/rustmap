@@ -1,38 +1,36 @@
 package io.github.pochemuaugust.rustmap3d.client.render;
 
+import java.nio.ByteBuffer;
+
 /**
- * Thin abstraction over OpenGL VAO/VBO/EBO allocation, zero-copy native re-specification, and
- * deletion so VRAM lifecycle guarantees can be verified deterministically in JUnit tests as well
- * as executed via LWJGL in-game.
+ * Thin abstraction over GPU vertex/index buffer allocation, zero-copy native upload, and deletion.
+ *
+ * <p>Implemented in-game by {@link Blaze3dMeshBackend} (RenderPearl/Blaze3D — works natively on
+ * both Vulkan and OpenGL) and by a deterministic mock backend in JUnit tests.
  */
 public interface GlMeshBackend {
     /**
-     * Allocates a new VAO + VBO + EBO triple and uploads {@code vertexByteLength} /
-     * {@code indexByteLength} bytes directly from the native addresses.
+     * Allocates a new GPU vertex + index buffer pair and uploads the direct native buffers.
      */
     GpuMeshHandle createAndUpload(
-            long vertexAddress,
-            long vertexByteLength,
+            ByteBuffer vertexBuffer,
             int vertexCount,
-            long indexAddress,
-            long indexByteLength,
+            ByteBuffer indexBuffer,
             int indexCount
     );
 
     /**
-     * Replaces the buffer contents of an existing VAO + VBO + EBO triple in-place without leaking
-     * or reallocating GL object names, returning the updated handle metadata.
+     * Replaces the buffer contents of an existing GPU mesh in-place when capacity permits, or
+     * cleanly destroys and reallocates the buffers without leaking VRAM.
      */
     GpuMeshHandle reupload(
             GpuMeshHandle existing,
-            long vertexAddress,
-            long vertexByteLength,
+            ByteBuffer vertexBuffer,
             int vertexCount,
-            long indexAddress,
-            long indexByteLength,
+            ByteBuffer indexBuffer,
             int indexCount
     );
 
-    /** Deletes the VAO, VBO and EBO owned by {@code handle}. */
+    /** Releases all GPU buffers owned by {@code handle}. */
     void delete(GpuMeshHandle handle);
 }

@@ -2,7 +2,6 @@ package io.github.pochemuaugust.rustmap3d.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -44,17 +43,52 @@ class FfmNativeBridgeTest {
     }
 
     @Test
+    void speculativeSeedGenerationRealOverrideAnd2dMapRender() {
+        try (NativeBridge bridge = NativeLibraryLoader.loadFromPath(nativeLibPath())) {
+            long baseline = bridge.liveObjects();
+
+            bridge.setWorldSeed(true, 123456789L);
+            bridge.setSpeculativeRadius(4);
+            int generated = bridge.updateSpeculative(0, 0, 0, 500);
+            assertEquals(81, generated); // (2*4 + 1)^2 = 81 chunks
+            assertEquals(81, bridge.cacheStats().speculativeChunks());
+            assertEquals(81, bridge.listResidentChunks(0).size());
+
+            // Real chunk at (0, 0) seamlessly overrides speculative chunk without changing count.
+            VoxelMaterial brightRed = VoxelMaterial.solid(VoxelMaterial.packRgba(255, 0, 0, 255), 0);
+            ChunkBatchWriter writer = new ChunkBatchWriter();
+            writer.addChunk(0, 0, 0, List.of(SectionPayload.uniform(5, brightRed, null)));
+            assertEquals(1, bridge.ingestChunks(writer.toByteArray()));
+            assertEquals(81, bridge.listResidentChunks(0).size());
+
+            // 2D parallel map render into direct ByteBuffer shows bright red real chunk at center.
+            ByteBuffer rgba = ByteBuffer.allocateDirect(32 * 32 * 4);
+            bridge.render2dMap(0, 8.0, 8.0, 1.0f, 32, 32, rgba);
+            int centerOff = (16 * 32 + 16) * 4;
+            int r = Byte.toUnsignedInt(rgba.get(centerOff));
+            int g = Byte.toUnsignedInt(rgba.get(centerOff + 1));
+            int b = Byte.toUnsignedInt(rgba.get(centerOff + 2));
+            int a = Byte.toUnsignedInt(rgba.get(centerOff + 3));
+            assertTrue(r > 200, "center red channel expected > 200, got " + r);
+            assertEquals(0, g);
+            assertEquals(0, b);
+            assertEquals(255, a);
+
+            assertEquals(baseline, bridge.liveObjects());
+        }
+    }
+
+    @Test
     void zeroCopyUploadersAndResidentChunkTracking() {
         try (NativeBridge bridge = NativeLibraryLoader.loadFromPath(nativeLibPath())) {
             long baseline = bridge.liveObjects();
 
-            // 1. Static 3D player marker upload provides raw pointers directly with zero leaks.
             int[] markerCounts = new int[2];
-            bridge.uploadPlayerMarkerMesh((vAddr, vLen, vCount, iAddr, iLen, iCount) -> {
-                assertNotEquals(0L, vAddr);
-                assertNotEquals(0L, iAddr);
-                assertEquals(vCount * 28L, vLen);
-                assertEquals(iCount * 4L, iLen);
+            bridge.uploadPlayerMarkerMesh((vBuf, vCount, iBuf, iCount) -> {
+                assertTrue(vBuf.isDirect());
+                assertTrue(iBuf.isDirect());
+                assertEquals(vCount * 28, vBuf.remaining());
+                assertEquals(iCount * 4, iBuf.remaining());
                 markerCounts[0] = vCount;
                 markerCounts[1] = iCount;
             });
@@ -62,7 +96,6 @@ class FfmNativeBridgeTest {
             assertEquals(24, markerCounts[1]);
             assertEquals(baseline, bridge.liveObjects());
 
-            // 2. Ingest two adjacent chunks and verify resident listing + epoch invalidation.
             VoxelMaterial stone = VoxelMaterial.solid(VoxelMaterial.packRgba(120, 120, 120, 255), 0);
             ChunkBatchWriter writer = new ChunkBatchWriter();
             writer.addChunk(0, 0, 0, List.of(SectionPayload.uniform(4, stone, null)));
@@ -74,21 +107,18 @@ class FfmNativeBridgeTest {
             assertEquals(List.of(), bridge.listResidentChunks(1));
             long epoch00Before = resident.get(0).meshEpoch();
 
-            //Absent chunk returns false without invoking callback.
-            assertFalse(bridge.uploadChunkMesh(0, 5, 5, 0, (va, vl, vc, ia, il, ic) -> {
+            assertFalse(bridge.uploadChunkMesh(0, 5, 5, 0, (vb, vc, ib, ic) -> {
                 throw new AssertionError("Should not invoke uploader for missing chunk");
             }));
 
-            // Present chunk invokes zero-copy callback with live native memory addresses.
-            assertTrue(bridge.uploadChunkMesh(0, 0, 0, 0, (vAddr, vLen, vCount, iAddr, iLen, iCount) -> {
-                assertNotEquals(0L, vAddr);
-                assertNotEquals(0L, iAddr);
+            assertTrue(bridge.uploadChunkMesh(0, 0, 0, 0, (vBuf, vCount, iBuf, iCount) -> {
+                assertTrue(vBuf.isDirect());
+                assertTrue(iBuf.isDirect());
                 assertEquals(4, vCount);
                 assertEquals(6, iCount);
             }));
             assertEquals(baseline, bridge.liveObjects());
 
-            // Removing East neighbour (1, 0) leaves 1 resident chunk and bumps (0, 0)'s meshEpoch!
             bridge.removeChunk(0, 1, 0);
             List<ResidentChunkMeta> afterRemove = bridge.listResidentChunks(0);
             assertEquals(1, afterRemove.size());

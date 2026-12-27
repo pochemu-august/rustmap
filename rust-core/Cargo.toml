@@ -12,8 +12,10 @@ authors = ["pochemu-august"]
 
 [workspace.dependencies]
 map-core = { path = "map-core" }
+map-gen = { path = "map-gen" }
 map-mesh = { path = "map-mesh" }
 bytemuck = { version = "1", features = ["derive"] }
+rayon = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

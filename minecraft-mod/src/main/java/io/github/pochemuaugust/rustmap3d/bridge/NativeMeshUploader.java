@@ -1,30 +1,31 @@
 package io.github.pochemuaugust.rustmap3d.bridge;
 
+import java.nio.ByteBuffer;
+
 /**
  * Zero-copy callback invoked while a native {@code Rm3dMesh} buffer is pinned on the call stack.
  *
- * <p>Implementations (such as LWJGL {@code GL15C.nglBufferData}) must consume the raw memory
- * addresses synchronously during {@link #upload} and must never retain them after returning, as
- * the FFM bridge immediately releases the native handle in its {@code finally} block.
+ * <p>Both {@code vertexBuffer} and {@code indexBuffer} are direct {@link ByteBuffer} views over
+ * the native Rust allocations (never copied onto the Java heap). Implementations (such as
+ * Minecraft 26.4.1 RenderPearl/Blaze3D {@code GpuDevice.createBuffer} and
+ * {@code CommandEncoder.writeToBuffer}) must consume them synchronously during {@link #upload} and
+ * must never retain references after returning, as the FFM bridge releases the native handle in
+ * its {@code finally} block.
  */
 @FunctionalInterface
 public interface NativeMeshUploader {
     /**
      * Uploads or inspects native vertex and index buffers in-place without Java heap copies.
      *
-     * @param vertexAddress    native pointer to interleaved 28-byte vertices ({@code 0} if empty)
-     * @param vertexByteLength byte size of the vertex buffer ({@code 28 * vertexCount})
-     * @param vertexCount      number of 28-byte vertices
-     * @param indexAddress     native pointer to little-endian {@code u32} indices ({@code 0} if empty)
-     * @param indexByteLength  byte size of the index buffer ({@code 4 * indexCount})
-     * @param indexCount       number of {@code u32} triangle indices
+     * @param vertexBuffer direct native byte view of interleaved 28-byte vertices (empty if 0)
+     * @param vertexCount  number of 28-byte vertices
+     * @param indexBuffer  direct native byte view of little-endian {@code u32} indices (empty if 0)
+     * @param indexCount   number of {@code u32} triangle indices
      */
     void upload(
-            long vertexAddress,
-            long vertexByteLength,
+            ByteBuffer vertexBuffer,
             int vertexCount,
-            long indexAddress,
-            long indexByteLength,
+            ByteBuffer indexBuffer,
             int indexCount
     );
 }

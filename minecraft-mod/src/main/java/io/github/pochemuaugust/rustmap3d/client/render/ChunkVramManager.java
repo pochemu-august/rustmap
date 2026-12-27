@@ -16,22 +16,26 @@ import java.util.Set;
 import java.util.function.IntBinaryOperator;
 
 /**
- * Manages the exact VRAM lifecycle (VAO/VBO/EBO) of chunk surface meshes and the 3D player marker.
+ * Manages the exact GPU buffer lifecycle of 3D chunk surface meshes and the 3D player marker.
  *
  * <p>Guarantees:
  * <ul>
+ *   <li><b>Bounded 3D window:</b> Even when speculative 2D radius is huge (e.g. 128 chunks), 3D
+ *       VRAM stays bounded to {@code maxChunkRadius3d} chunks around the camera focus so GPU
+ *       memory never explodes.</li>
  *   <li><b>Rebuild in-place:</b> When a chunk's {@code meshEpoch} or target {@code lod} changes,
- *       its existing VAO/VBO/EBO triple is re-specified in-place (or deleted immediately if the new
- *       mesh is empty).</li>
- *   <li><b>Eviction &amp; unload cleanup:</b> Any chunk absent from Rust's resident list for the
- *       current dimension has its VAO/VBO/EBO deleted on the very next sync pass.</li>
+ *       its GPU buffers are updated in-place or cleanly replaced.</li>
+ *   <li><b>Eviction &amp; out-of-range cleanup:</b> Any chunk absent from Rust's resident list or
+ *       outside the 3D window has its GPU buffers closed immediately on the next sync pass.</li>
  *   <li><b>Dimension switch &amp; disconnect cleanup:</b> Switching dimensions or calling
- *       {@link #releaseChunkMeshes()} / {@link #close()} frees 100% of allocated GL buffers.</li>
+ *       {@link #releaseChunkMeshes()} / {@link #close()} frees 100% of allocated GPU buffers.</li>
  * </ul>
  */
 public final class ChunkVramManager implements AutoCloseable {
     /** Default cap on GPU mesh uploads per rendered frame to avoid frame-time spikes. */
     public static final int DEFAULT_MAX_UPLOADS_PER_FRAME = 24;
+    /** Default 3D chunk radius around the camera target (in chunks, Chebyshev distance). */
+    public static final int DEFAULT_3D_CHUNK_RADIUS = 48;
 
     /** Drawable VRAM entry for one cached chunk. */
     public record ChunkDrawEntry(
@@ -57,14 +61,8 @@ public final class ChunkVramManager implements AutoCloseable {
     }
 
     /**
-     * Synchronizes VRAM buffers with the native core's resident chunks for {@code dimensionId}.
-     *
-     * @param dimensionId        active FFI dimension id ({@code 0..2})
-     * @param focusBlockX        camera target X (used to upload nearest chunks first)
-     * @param focusBlockZ        camera target Z (used to upload nearest chunks first)
-     * @param lodSelector        maps {@code (chunkX, chunkZ) -> lod (0..4)}
-     * @param maxUploadsPerFrame maximum native mesh builds/uploads performed in this frame
-     * @return number of chunk meshes uploaded or updated during this call
+     * Synchronizes VRAM buffers with the native core's resident chunks for {@code dimensionId}
+     * within {@link #DEFAULT_3D_CHUNK_RADIUS}.
      */
     public int syncFrame(
             NativeBridge bridge,
@@ -74,6 +72,30 @@ public final class ChunkVramManager implements AutoCloseable {
             IntBinaryOperator lodSelector,
             int maxUploadsPerFrame
     ) {
+        return syncFrame(
+                bridge,
+                dimensionId,
+                focusBlockX,
+                focusBlockZ,
+                lodSelector,
+                maxUploadsPerFrame,
+                DEFAULT_3D_CHUNK_RADIUS
+        );
+    }
+
+    /**
+     * Synchronizes VRAM buffers with the native core's resident chunks for {@code dimensionId}
+     * within {@code maxChunkRadius3d} chunks of {@code (focusBlockX, focusBlockZ)}.
+     */
+    public int syncFrame(
+            NativeBridge bridge,
+            int dimensionId,
+            double focusBlockX,
+            double focusBlockZ,
+            IntBinaryOperator lodSelector,
+            int maxUploadsPerFrame,
+            int maxChunkRadius3d
+    ) {
         Objects.requireNonNull(bridge, "bridge");
         Objects.requireNonNull(lodSelector, "lodSelector");
 
@@ -82,17 +104,26 @@ public final class ChunkVramManager implements AutoCloseable {
             this.activeDimensionId = dimensionId;
         }
 
+        int focusCx = ((int) Math.floor(focusBlockX)) >> 4;
+        int focusCz = ((int) Math.floor(focusBlockZ)) >> 4;
+
         List<ResidentChunkMeta> resident = bridge.listResidentChunks(dimensionId);
-        Set<Long> residentKeys = new HashSet<>(resident.size() * 2);
+        List<ResidentChunkMeta> inRange = new ArrayList<>(Math.min(resident.size(), 4096));
+        Set<Long> inRangeKeys = new HashSet<>(Math.min(resident.size() * 2, 8192));
         for (ResidentChunkMeta meta : resident) {
-            residentKeys.add(meta.packedPos());
+            int dx = Math.abs(meta.chunkX() - focusCx);
+            int dz = Math.abs(meta.chunkZ() - focusCz);
+            if (Math.max(dx, dz) <= maxChunkRadius3d) {
+                inRange.add(meta);
+                inRangeKeys.add(meta.packedPos());
+            }
         }
 
-        // 1. Delete VRAM buffers of any chunks evicted from Rust's LRU cache or unloaded.
+        // 1. Delete GPU buffers of any chunks evicted from Rust or outside the 3D view window.
         Iterator<Map.Entry<Long, ChunkDrawEntry>> it = this.entries.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<Long, ChunkDrawEntry> mapEntry = it.next();
-            if (!residentKeys.contains(mapEntry.getKey())) {
+            if (!inRangeKeys.contains(mapEntry.getKey())) {
                 ChunkDrawEntry stale = mapEntry.getValue();
                 if (stale.handle() != null) {
                     this.backend.delete(stale.handle());
@@ -101,11 +132,11 @@ public final class ChunkVramManager implements AutoCloseable {
             }
         }
 
-        // 2. Collect missing, epoch-invalidated, or LOD-changed chunks.
+        // 2. Collect missing, epoch-invalidated, or LOD-changed chunks within the 3D window.
         record WorkItem(ResidentChunkMeta meta, int desiredLod, double distSq) {
         }
         List<WorkItem> work = new ArrayList<>();
-        for (ResidentChunkMeta meta : resident) {
+        for (ResidentChunkMeta meta : inRange) {
             int desiredLod = lodSelector.applyAsInt(meta.chunkX(), meta.chunkZ());
             ChunkDrawEntry existing = this.entries.get(meta.packedPos());
             if (existing != null
@@ -137,7 +168,7 @@ public final class ChunkVramManager implements AutoCloseable {
                     meta.chunkX(),
                     meta.chunkZ(),
                     item.desiredLod(),
-                    (vAddr, vLen, vCount, iAddr, iLen, iCount) -> {
+                    (vBuf, vCount, iBuf, iCount) -> {
                         GpuMeshHandle updatedHandle;
                         if (iCount <= 0 || vCount <= 0) {
                             if (prev != null && prev.handle() != null) {
@@ -146,10 +177,10 @@ public final class ChunkVramManager implements AutoCloseable {
                             updatedHandle = null;
                         } else if (prev != null && prev.handle() != null) {
                             updatedHandle = this.backend.reupload(
-                                    prev.handle(), vAddr, vLen, vCount, iAddr, iLen, iCount);
+                                    prev.handle(), vBuf, vCount, iBuf, iCount);
                         } else {
                             updatedHandle = this.backend.createAndUpload(
-                                    vAddr, vLen, vCount, iAddr, iLen, iCount);
+                                    vBuf, vCount, iBuf, iCount);
                         }
                         this.entries.put(key, new ChunkDrawEntry(
                                 meta.chunkX(),
@@ -172,10 +203,9 @@ public final class ChunkVramManager implements AutoCloseable {
         if (this.playerMarkerHandle != null) {
             return this.playerMarkerHandle;
         }
-        bridge.uploadPlayerMarkerMesh((vAddr, vLen, vCount, iAddr, iLen, iCount) -> {
+        bridge.uploadPlayerMarkerMesh((vBuf, vCount, iBuf, iCount) -> {
             if (vCount > 0 && iCount > 0) {
-                this.playerMarkerHandle = this.backend.createAndUpload(
-                        vAddr, vLen, vCount, iAddr, iLen, iCount);
+                this.playerMarkerHandle = this.backend.createAndUpload(vBuf, vCount, iBuf, iCount);
             }
         });
         return this.playerMarkerHandle;
@@ -186,7 +216,7 @@ public final class ChunkVramManager implements AutoCloseable {
         return Collections.unmodifiableCollection(this.entries.values());
     }
 
-    /** Number of non-empty chunk VAOs currently resident in VRAM. */
+    /** Number of non-empty chunk meshes currently resident in VRAM. */
     public int drawableChunkCount() {
         int count = 0;
         for (ChunkDrawEntry entry : this.entries.values()) {
@@ -208,7 +238,7 @@ public final class ChunkVramManager implements AutoCloseable {
         return tris;
     }
 
-    /** Deletes all chunk VAOs/VBOs/EBOs (used on dimension change and world disconnect). */
+    /** Deletes all chunk GPU buffers (used on dimension change and world disconnect). */
     public void releaseChunkMeshes() {
         for (ChunkDrawEntry entry : this.entries.values()) {
             if (entry.handle() != null) {

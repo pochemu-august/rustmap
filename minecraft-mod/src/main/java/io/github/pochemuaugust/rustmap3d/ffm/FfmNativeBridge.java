@@ -16,6 +16,8 @@ import java.lang.foreign.StructLayout;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -24,7 +26,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Java 22+ Foreign Function &amp; Memory (FFM) implementation of {@link NativeBridge}.
+ * Java 25+ Foreign Function &amp; Memory (FFM) implementation of {@link NativeBridge} (ABI v4).
  *
  * <p>Memory ownership rules enforced here:
  * <ul>
@@ -44,6 +46,9 @@ public final class FfmNativeBridge implements NativeBridge {
     private static final int STATUS_PANIC = 4;
     private static final int STATUS_CORRUPT_PAYLOAD = 5;
     private static final int DIMENSION_INVALID_INPUT = -2;
+
+    private static final ByteBuffer EMPTY_DIRECT_BUFFER =
+            ByteBuffer.allocateDirect(0).order(ByteOrder.nativeOrder());
 
     /** Exact C layout of {@code Rm3dPlayerInfo} (56 bytes, 4-byte aligned, no padding). */
     private static final StructLayout PLAYER_INFO_LAYOUT = MemoryLayout.structLayout(
@@ -73,7 +78,7 @@ public final class FfmNativeBridge implements NativeBridge {
             ValueLayout.JAVA_INT.withName("cached_chunks"),
             ValueLayout.JAVA_INT.withName("dirty_chunks"),
             ValueLayout.JAVA_INT.withName("cached_meshes"),
-            ValueLayout.JAVA_INT.withName("reserved")
+            ValueLayout.JAVA_INT.withName("speculative_chunks")
     );
 
     /** Exact C layout of {@code Rm3dChunkMeta} (16 bytes, 8-byte aligned, no padding). */
@@ -111,6 +116,7 @@ public final class FfmNativeBridge implements NativeBridge {
     private static final long OFF_CS_CACHED_CHUNKS = offset(CACHE_STATS_LAYOUT, "cached_chunks");
     private static final long OFF_CS_DIRTY_CHUNKS = offset(CACHE_STATS_LAYOUT, "dirty_chunks");
     private static final long OFF_CS_CACHED_MESHES = offset(CACHE_STATS_LAYOUT, "cached_meshes");
+    private static final long OFF_CS_SPEC_CHUNKS = offset(CACHE_STATS_LAYOUT, "speculative_chunks");
 
     static {
         if (PLAYER_INFO_LAYOUT.byteSize() != 56L) {
@@ -133,6 +139,10 @@ public final class FfmNativeBridge implements NativeBridge {
     private final MethodHandle fnContextFree;
     private final MethodHandle fnPlayerUpdate;
     private final MethodHandle fnDimensionFromKey;
+    private final MethodHandle fnSetWorldSeed;
+    private final MethodHandle fnSetSpeculativeRadius;
+    private final MethodHandle fnUpdateSpeculative;
+    private final MethodHandle fnRender2dMap;
     private final MethodHandle fnContextDescribe;
     private final MethodHandle fnBytesPtr;
     private final MethodHandle fnBytesLen;
@@ -196,6 +206,42 @@ public final class FfmNativeBridge implements NativeBridge {
                     ));
             this.fnDimensionFromKey = downcall(linker, lookup, "rm3d_dimension_from_key",
                     FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_LONG
+                    ));
+            this.fnSetWorldSeed = downcall(linker, lookup, "rm3d_set_world_seed",
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_BYTE,
+                            ValueLayout.JAVA_LONG
+                    ));
+            this.fnSetSpeculativeRadius = downcall(linker, lookup, "rm3d_set_speculative_radius",
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT
+                    ));
+            this.fnUpdateSpeculative = downcall(linker, lookup, "rm3d_update_speculative",
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS
+                    ));
+            this.fnRender2dMap = downcall(linker, lookup, "rm3d_render_2d_map",
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_DOUBLE,
+                            ValueLayout.JAVA_DOUBLE,
+                            ValueLayout.JAVA_FLOAT,
+                            ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
                             ValueLayout.JAVA_LONG
@@ -391,6 +437,100 @@ public final class FfmNativeBridge implements NativeBridge {
     }
 
     @Override
+    public void setWorldSeed(boolean hasSeed, long seed) {
+        ensureOpen();
+        int status;
+        try {
+            status = (int) this.fnSetWorldSeed.invokeExact(
+                    this.context,
+                    (byte) (hasSeed ? 1 : 0),
+                    seed
+            );
+        } catch (Throwable t) {
+            throw new NativeBridgeException("rm3d_set_world_seed invocation failed", t);
+        }
+        if (status != STATUS_OK) {
+            throw statusException("rm3d_set_world_seed", status);
+        }
+    }
+
+    @Override
+    public void setSpeculativeRadius(int radiusChunks) {
+        ensureOpen();
+        int status;
+        try {
+            status = (int) this.fnSetSpeculativeRadius.invokeExact(
+                    this.context,
+                    Math.max(0, radiusChunks)
+            );
+        } catch (Throwable t) {
+            throw new NativeBridgeException("rm3d_set_speculative_radius invocation failed", t);
+        }
+        if (status != STATUS_OK) {
+            throw statusException("rm3d_set_speculative_radius", status);
+        }
+    }
+
+    @Override
+    public int updateSpeculative(int dimensionId, int centerChunkX, int centerChunkZ, int maxNewChunks) {
+        ensureOpen();
+        int status;
+        try {
+            status = (int) this.fnUpdateSpeculative.invokeExact(
+                    this.context,
+                    dimensionId,
+                    centerChunkX,
+                    centerChunkZ,
+                    Math.max(0, maxNewChunks),
+                    this.outU32
+            );
+        } catch (Throwable t) {
+            throw new NativeBridgeException("rm3d_update_speculative invocation failed", t);
+        }
+        if (status != STATUS_OK) {
+            throw statusException("rm3d_update_speculative", status);
+        }
+        return this.outU32.get(ValueLayout.JAVA_INT, 0L);
+    }
+
+    @Override
+    public void render2dMap(
+            int dimensionId,
+            double centerX,
+            double centerZ,
+            float blocksPerPixel,
+            int width,
+            int height,
+            ByteBuffer outRgba
+    ) {
+        Objects.requireNonNull(outRgba, "outRgba");
+        if (!outRgba.isDirect()) {
+            throw new IllegalArgumentException("outRgba must be a direct ByteBuffer");
+        }
+        ensureOpen();
+        MemorySegment target = MemorySegment.ofBuffer(outRgba);
+        int status;
+        try {
+            status = (int) this.fnRender2dMap.invokeExact(
+                    this.context,
+                    dimensionId,
+                    centerX,
+                    centerZ,
+                    blocksPerPixel,
+                    width,
+                    height,
+                    target,
+                    target.byteSize()
+            );
+        } catch (Throwable t) {
+            throw new NativeBridgeException("rm3d_render_2d_map invocation failed", t);
+        }
+        if (status != STATUS_OK) {
+            throw statusException("rm3d_render_2d_map", status);
+        }
+    }
+
+    @Override
     public int ingestChunks(byte[] batchPacket) {
         Objects.requireNonNull(batchPacket, "batchPacket");
         ensureOpen();
@@ -438,7 +578,6 @@ public final class FfmNativeBridge implements NativeBridge {
             throw new NativeBridgeException("rm3d_resident_chunk_count invocation failed", t);
         }
         if (count <= 0) {
-            // Still validate dimensionId by issuing a 0-capacity copy check so invalid dimensions throw.
             int status;
             try {
                 status = (int) this.fnCopyResidentChunks.invokeExact(
@@ -535,7 +674,6 @@ public final class FfmNativeBridge implements NativeBridge {
     }
 
     @Override
-    @SuppressWarnings("restricted")
     public Optional<MeshPayload> buildChunkMesh(int dimensionId, int chunkX, int chunkZ, int lod) {
         MeshPayload[] holder = new MeshPayload[1];
         boolean present = uploadChunkMesh(
@@ -543,39 +681,43 @@ public final class FfmNativeBridge implements NativeBridge {
                 chunkX,
                 chunkZ,
                 lod,
-                (vAddr, vLen, vCount, iAddr, iLen, iCount) -> {
-                    byte[] vBytes = vLen == 0L
-                            ? new byte[0]
-                            // SAFETY: `vAddr` is a live native buffer of `vLen` bytes during this callback.
-                            : MemorySegment.ofAddress(vAddr).reinterpret(vLen).toArray(ValueLayout.JAVA_BYTE);
-                    byte[] iBytes = iLen == 0L
-                            ? new byte[0]
-                            // SAFETY: `iAddr` is a live native buffer of `iLen` bytes during this callback.
-                            : MemorySegment.ofAddress(iAddr).reinterpret(iLen).toArray(ValueLayout.JAVA_BYTE);
+                (vBuf, vCount, iBuf, iCount) -> {
+                    byte[] vBytes = new byte[vBuf.remaining()];
+                    vBuf.get(vBytes);
+                    byte[] iBytes = new byte[iBuf.remaining()];
+                    iBuf.get(iBytes);
                     holder[0] = new MeshPayload(vCount, vBytes, iCount, iBytes);
                 }
         );
         return present ? Optional.of(holder[0]) : Optional.empty();
     }
 
+    @SuppressWarnings("restricted")
     private void deliverPinnedMesh(MemorySegment handle, NativeMeshUploader uploader) {
         try {
             int vCount = (int) this.fnMeshVertexCount.invokeExact(handle);
             long vBytesLen = (long) this.fnMeshVertexBytesLen.invokeExact(handle);
-            long vAddr = 0L;
+            ByteBuffer vBuf;
             if (vBytesLen > 0L) {
                 MemorySegment vPtr = (MemorySegment) this.fnMeshVertexPtr.invokeExact(handle);
-                vAddr = vPtr.address();
+                // SAFETY: `vPtr` points to `vBytesLen` initialized bytes owned by `handle` until `finally`.
+                vBuf = vPtr.reinterpret(vBytesLen).asByteBuffer().order(ByteOrder.nativeOrder());
+            } else {
+                vBuf = EMPTY_DIRECT_BUFFER.duplicate();
             }
 
             int iCount = (int) this.fnMeshIndexCount.invokeExact(handle);
             long iBytesLen = (long) this.fnMeshIndexBytesLen.invokeExact(handle);
-            long iAddr = 0L;
+            ByteBuffer iBuf;
             if (iBytesLen > 0L) {
                 MemorySegment iPtr = (MemorySegment) this.fnMeshIndexPtr.invokeExact(handle);
-                iAddr = iPtr.address();
+                // SAFETY: `iPtr` points to `iBytesLen` initialized bytes owned by `handle` until `finally`.
+                iBuf = iPtr.reinterpret(iBytesLen).asByteBuffer().order(ByteOrder.nativeOrder());
+            } else {
+                iBuf = EMPTY_DIRECT_BUFFER.duplicate();
             }
-            uploader.upload(vAddr, vBytesLen, vCount, iAddr, iBytesLen, iCount);
+
+            uploader.upload(vBuf, vCount, iBuf, iCount);
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Throwable t) {
@@ -606,7 +748,8 @@ public final class FfmNativeBridge implements NativeBridge {
                 s.get(ValueLayout.JAVA_LONG, OFF_CS_MESH_MISSES),
                 s.get(ValueLayout.JAVA_INT, OFF_CS_CACHED_CHUNKS),
                 s.get(ValueLayout.JAVA_INT, OFF_CS_DIRTY_CHUNKS),
-                s.get(ValueLayout.JAVA_INT, OFF_CS_CACHED_MESHES)
+                s.get(ValueLayout.JAVA_INT, OFF_CS_CACHED_MESHES),
+                s.get(ValueLayout.JAVA_INT, OFF_CS_SPEC_CHUNKS)
         );
     }
 
@@ -719,7 +862,7 @@ public final class FfmNativeBridge implements NativeBridge {
     ) {
         MemorySegment addr = lookup.find(symbol).orElseThrow(
                 () -> new NativeBridgeException("Missing symbol in native library: " + symbol));
-        // SAFETY: `descriptor` matches the `extern "C"` signature exported by `map-ffi` (ABI v3).
+        // SAFETY: `descriptor` matches the `extern "C"` signature exported by `map-ffi` (ABI v4).
         return linker.downcallHandle(addr, descriptor);
     }
 

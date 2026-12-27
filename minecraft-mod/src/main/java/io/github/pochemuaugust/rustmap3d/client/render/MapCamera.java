@@ -16,7 +16,7 @@ public final class MapCamera {
     public static final float MIN_PITCH_DEG = 15.0f;
     public static final float MAX_PITCH_DEG = 89.0f;
     public static final float MIN_DISTANCE = 16.0f;
-    public static final float MAX_DISTANCE = 1536.0f;
+    public static final float MAX_DISTANCE = 4096.0f;
     public static final float DEFAULT_PITCH_DEG = 55.0f;
     public static final float DEFAULT_YAW_DEG = 180.0f; // North-up (-Z at top of screen)
     public static final float DEFAULT_DISTANCE = 160.0f;
@@ -156,10 +156,41 @@ public final class MapCamera {
     }
 
     /**
+     * Computes blocks-per-pixel scale for 2D top-down mode matching the current zoom distance.
+     */
+    public float blocksPerPixel2d(int textureHeight) {
+        int safeH = Math.max(1, textureHeight);
+        double worldHeight = 2.0 * this.distance * Math.tan(Math.toRadians(DEFAULT_FOV_DEG * 0.5));
+        return (float) Math.max(0.25, Math.min(32.0, worldHeight / safeH));
+    }
+
+    /** Pans the target in North-up 2D top-down mode by screen-pixel drag deltas. */
+    public void pan2dScreenDrag(double dragPixelsX, double dragPixelsY, double guiBlocksPerPixel) {
+        if (!Double.isFinite(dragPixelsX) || !Double.isFinite(dragPixelsY)) {
+            return;
+        }
+        this.targetX = clampCoord(this.targetX - dragPixelsX * guiBlocksPerPixel);
+        this.targetZ = clampCoord(this.targetZ - dragPixelsY * guiBlocksPerPixel);
+    }
+
+    /**
      * Writes the combined perspective-projection &times; camera-centered-view matrix into
-     * {@code dest}. In this space the camera eye sits at {@code (0, 0, 0)}.
+     * {@code dest} assuming OpenGL {@code [-1, 1]} depth clip space.
      */
     public Matrix4f buildViewProjectionMatrix(int framebufferWidth, int framebufferHeight, Matrix4f dest) {
+        return buildViewProjectionMatrix(framebufferWidth, framebufferHeight, false, dest);
+    }
+
+    /**
+     * Writes the combined perspective-projection &times; camera-centered-view matrix into
+     * {@code dest} for either Vulkan ({@code zZeroToOne = true}) or OpenGL ({@code false}).
+     */
+    public Matrix4f buildViewProjectionMatrix(
+            int framebufferWidth,
+            int framebufferHeight,
+            boolean zZeroToOne,
+            Matrix4f dest
+    ) {
         float aspect = (float) Math.max(1, framebufferWidth) / (float) Math.max(1, framebufferHeight);
         float near = Math.max(1.5f, this.distance * 0.02f);
         float far = Math.max(1024.0f, this.distance * 8.0f + 768.0f);
@@ -168,7 +199,7 @@ public final class MapCamera {
         float offY = (float) eyeOffsetY();
         float offZ = (float) eyeOffsetZ();
 
-        return dest.setPerspective((float) Math.toRadians(DEFAULT_FOV_DEG), aspect, near, far)
+        return dest.setPerspective((float) Math.toRadians(DEFAULT_FOV_DEG), aspect, near, far, zZeroToOne)
                 .lookAt(0.0f, 0.0f, 0.0f, -offX, -offY, -offZ, 0.0f, 1.0f, 0.0f);
     }
 

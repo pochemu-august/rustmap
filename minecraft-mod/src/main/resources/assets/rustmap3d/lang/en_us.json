@@ -1,9 +1,12 @@
 {
-	"category.rustmap3d.main": "RustMap3D",
-	"key.rustmap3d.open_map": "Open 3D World Map",
-	"screen.rustmap3d.title": "RustMap3D World Map",
-	"screen.rustmap3d.controls": "LMB: Orbit | RMB / WASD: Pan | Scroll / Q / E: Zoom | Space: Center | R: Reset View | M / Esc: Close",
-	"message.rustmap3d.java22_required": "[RustMap3D] Java 22+ is required for the FFM native bridge (running on Java %s). Map is disabled.",
-	"message.rustmap3d.native_unavailable": "[RustMap3D] Native core unavailable: %s",
-	"message.rustmap3d.sync_status": "[RustMap3D] %s"
+  "key.category.rustmap3d.main": "RustMap3D",
+  "key.rustmap3d.open_map": "Open 2D/3D World Map",
+  "screen.rustmap3d.title": "RustMap3D World Map",
+  "screen.rustmap3d.mode_2d": "View: 2D",
+  "screen.rustmap3d.mode_3d": "View: 3D",
+  "screen.rustmap3d.radius": "Radius: %sch",
+  "screen.rustmap3d.seed_hint": "World Seed...",
+  "screen.rustmap3d.apply_seed": "Apply",
+  "screen.rustmap3d.controls": "V: 2D/3D | Drag: Pan (2D) / Orbit (3D) | Right-Drag / WASD: Pan | Scroll / Q / E: Zoom | R: Reset | M / Esc: Close",
+  "message.rustmap3d.native_unavailable": "[RustMap3D] Native core is unavailable: %s"
 }

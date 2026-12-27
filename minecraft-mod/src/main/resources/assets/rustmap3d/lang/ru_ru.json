@@ -1,9 +1,12 @@
 {
-	"category.rustmap3d.main": "RustMap3D",
-	"key.rustmap3d.open_map": "Открыть 3D-карту мира",
-	"screen.rustmap3d.title": "3D-карта мира RustMap3D",
-	"screen.rustmap3d.controls": "ЛКМ: Вращение | ПКМ / WASD: Перемещение | Колесо / Q / E: Зум | Пробел: На игрока | R: Сброс вида | M / Esc: Закрыть",
-	"message.rustmap3d.java22_required": "[RustMap3D] Для нативного FFM-моста требуется Java 22+ (текущая версия: Java %s). Карта отключена.",
-	"message.rustmap3d.native_unavailable": "[RustMap3D] Нативное ядро недоступно: %s",
-	"message.rustmap3d.sync_status": "[RustMap3D] %s"
+  "key.category.rustmap3d.main": "RustMap3D",
+  "key.rustmap3d.open_map": "Открыть 2D/3D-карту мира",
+  "screen.rustmap3d.title": "RustMap3D — Карта мира",
+  "screen.rustmap3d.mode_2d": "Режим: 2D",
+  "screen.rustmap3d.mode_3d": "Режим: 3D",
+  "screen.rustmap3d.radius": "Радиус: %sч",
+  "screen.rustmap3d.seed_hint": "Сид мира...",
+  "screen.rustmap3d.apply_seed": "ОК",
+  "screen.rustmap3d.controls": "V: 2D/3D | ЛКМ: Двигать (2D) / Вращать (3D) | ПКМ / WASD: Панорама | Колесо / Q / E: Зум | R: Сброс | M / Esc: Закрыть",
+  "message.rustmap3d.native_unavailable": "[RustMap3D] Нативное ядро недоступно: %s"
 }

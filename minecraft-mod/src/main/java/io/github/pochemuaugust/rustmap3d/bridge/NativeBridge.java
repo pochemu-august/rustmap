@@ -1,19 +1,18 @@
 package io.github.pochemuaugust.rustmap3d.bridge;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Optional;
 
 /**
- * Java 21-compatible interface over the Rust C-ABI core ({@code map-ffi}).
+ * Java 25+ interface over the Rust C-ABI core ({@code map-ffi}).
  *
- * <p>The concrete FFM implementation lives in the {@code ffm} source set (compiled with
- * {@code --release 22}) and is loaded reflectively only when the game runs on Java 22+.
- * Instances own a single native {@code Rm3dContext} and are not thread-safe; callers must
- * synchronize external access or confine an instance to one thread (e.g. the render/client thread).
+ * <p>Instances own a single native {@code Rm3dContext} and are not thread-safe; callers must
+ * synchronize external access or confine an instance to one thread (e.g. the client/render thread).
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm3d_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 3;
+    int EXPECTED_ABI_VERSION = 4;
 
     /** Returned by {@link #dimensionFromKey(String)} for an unrecognised registry key. */
     int DIMENSION_UNKNOWN = -1;
@@ -32,11 +31,43 @@ public interface NativeBridge extends AutoCloseable {
 
     /**
      * Sends the current player pose to the Rust context and returns the derived spatial summary.
-     *
-     * @throws NativeBridgeException if any coordinate is non-finite, out of bounds, or the
-     *                               dimension id is invalid
      */
     PlayerInfo updatePlayer(double x, double y, double z, float yaw, float pitch, int dimensionId);
+
+    /**
+     * Configures (or clears when {@code hasSeed == false}) the 64-bit world seed used for
+     * speculative terrain generation. Changing the seed clears existing speculative chunks.
+     */
+    void setWorldSeed(boolean hasSeed, long seed);
+
+    /**
+     * Sets the speculative generation radius in chunks around the player/camera center
+     * (clamped in native code to {@code 0..160}).
+     */
+    void setSpeculativeRadius(int radiusChunks);
+
+    /**
+     * Generates up to {@code maxNewChunks} missing speculative chunks in expanding rings around
+     * {@code (centerChunkX, centerChunkZ)} in parallel via {@code rayon}.
+     *
+     * @return number of newly generated speculative chunks
+     */
+    int updateSpeculative(int dimensionId, int centerChunkX, int centerChunkZ, int maxNewChunks);
+
+    /**
+     * Renders a top-down 2D RGBA8 map image directly into {@code outRgba} (must be a direct
+     * {@link ByteBuffer} with capacity at least {@code width * height * 4} bytes) in parallel via
+     * {@code rayon}, overlaying real explored chunks seamlessly over speculative terrain.
+     */
+    void render2dMap(
+            int dimensionId,
+            double centerX,
+            double centerZ,
+            float blocksPerPixel,
+            int width,
+            int height,
+            ByteBuffer outRgba
+    );
 
     /**
      * Ingests a compact {@code RM3B} v1 binary chunk batch produced by {@link ChunkBatchWriter}
@@ -45,21 +76,21 @@ public interface NativeBridge extends AutoCloseable {
     int ingestChunks(byte[] batchPacket);
 
     /**
-     * Removes a single chunk from the native cache if present and invalidates its cardinal
+     * Removes a single real chunk from the native cache if present and invalidates its cardinal
      * neighbours' cached meshes.
      */
     void removeChunk(int dimensionId, int chunkX, int chunkZ);
 
     /**
-     * Lists all chunks currently resident in the native cache for {@code dimensionId} together
-     * with their monotonic {@code meshEpoch}.
+     * Lists all chunks currently resident in the native cache (real + speculative) for
+     * {@code dimensionId} together with their monotonic {@code meshEpoch}.
      */
     List<ResidentChunkMeta> listResidentChunks(int dimensionId);
 
     /**
      * Zero-copy GPU upload path: builds (or hits cached) 3D surface mesh for
-     * {@code (dimensionId, chunkX, chunkZ)} at {@code lod} ({@code 0..4}), passes raw native buffer
-     * addresses directly to {@code uploader}, and releases the native mesh handle immediately.
+     * {@code (dimensionId, chunkX, chunkZ)} at {@code lod} ({@code 0..4}), passes direct native
+     * {@link ByteBuffer} views to {@code uploader}, and releases the native mesh handle immediately.
      *
      * @return {@code true} if the chunk exists in cache and {@code uploader} was invoked,
      *         {@code false} if the chunk is not cached
@@ -83,10 +114,10 @@ public interface NativeBridge extends AutoCloseable {
      */
     Optional<MeshPayload> buildChunkMesh(int dimensionId, int chunkX, int chunkZ, int lod);
 
-    /** Queries current chunk and mesh cache counters from the native context. */
+    /** Queries current chunk, speculative, and mesh cache counters from the native context. */
     CacheStats cacheStats();
 
-    /** Drops all cached chunks and meshes in the native context (e.g. on world disconnect). */
+    /** Drops all cached real/speculative chunks and meshes in the native context. */
     void clearCache();
 
     /**

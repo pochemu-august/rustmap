@@ -2,29 +2,34 @@
 
 > **Languages:** English | [Русский](README.ru.md)
 
-**RustMap3D** is a client-side Fabric mod for **Minecraft 1.21.4** that renders an interactive, fullscreen in-game 3D world map while offloading heavy terrain processing, speculative seed-based terrain generation, and 3D mesh construction to a native **Rust** engine via the Java **Foreign Function & Memory (FFM) API**.
+**RustMap3D** is a client-side Fabric mod for **Minecraft 26.4.1** that renders an interactive, fullscreen in-game **2D & 3D world map** while offloading heavy chunk decoding, multi-threaded (`rayon`) speculative seed-based terrain generation, top-down 2D map rendering, and 3D mesh construction to a native **Rust** engine via the Java **Foreign Function & Memory (FFM) API**.
+
+Rendering uses Minecraft 26.4.1's native **RenderPearl / Blaze3D** graphics API (`GpuDevice`, `CommandEncoder`, `RenderPass`, `RenderPipeline`, `GpuBuffer`, `GpuTexture`, `TextureTarget`) — working natively on both **Vulkan** (default in 26.4.1) and **OpenGL** with zero raw LWJGL OpenGL calls.
 
 ---
 
-## Project Status — Phase 2 (In-Game OpenGL 3D World Map)
+## Key Features Implemented
 
-- [x] **Phase 0:** Monorepo scaffold, Rust workspace (`map-core`, `map-gen`, `map-mesh`, `map-ffi`), Fabric 1.21.4 mod, zero-leak C-ABI ↔ Java 22+ FFM bridge, bilingual docs, quality gates.
-- [x] **Phase 1:** Compact `RM3B` paletted-section batch wire format, top-surface & Y-slice extractor, bounded LRU chunk & mesh caches with 4-neighbour dirty invalidation, greedy 3D surface mesher with cross-chunk hidden-face culling and 5 LOD levels (`Lod0`..=`Lod4`).
-- [x] **Phase 2:** Fullscreen OpenGL 3.2+ Core 3D world map screen (`M` key), zero-copy `nglBufferData` GPU uploads directly from FFM `MemorySegment` addresses, strict VAO/VBO/EBO VRAM lifecycle & `GlStateGuard` state hygiene, tick-budgeted event-driven chunk extraction, 3D directional player marker, and orbit/pan/zoom 3D camera.
-- [ ] **Phase 3:** Dimension modes (The End islands, dynamic Y-slice mode for The Nether) and Day / Night lighting shaders.
-- [ ] **Phase 4:** Background multi-threaded speculative terrain generation from world seed with configurable radius and CPU/RAM budgets.
-- [ ] **Phase 5:** Final optimization, user guide, and GitHub Release.
+- **Minecraft 26.4.1 / Java 25–27:** Single-tier `--release 25` Fabric mod (Fabric Loom `1.20.2`, Fabric Loader `>= 0.20.1`, Fabric API `0.170.1+26.4.1`), runs out of the box without `--enable-native-access=ALL-UNNAMED`.
+- **Vulkan + OpenGL Native Rendering:** Zero raw OpenGL calls; 2D map renders into a `GpuTexture` (`RGBA8_UNORM`) and 3D terrain renders into a `TextureTarget` (`RGBA8_UNORM` + `D32_FLOAT`) with Vulkan/OpenGL clip-space depth (`isZZeroToOne`) handled automatically.
+- **Clean Terrain Visuals:** Non-full decorative blocks (tall grass, flowers, ferns, saplings, bushes, torches, carpets, snow layers) are filtered out during chunk extraction so surface terrain is clean and smooth without "green spikes".
+- **Large-Radius Seed Map (2D & 3D):**
+  - Multi-threaded (`rayon`) deterministic terrain & biome generator in `map-gen` (Overworld, Nether, End) with configurable radius (`32 / 64 / 96 / 128` chunks) and bounded RAM caching.
+  - Automatic seed detection in singleplayer (`IntegratedServer`) + manual seed input box for multiplayer servers.
+  - Instant **2D / 3D toggle** (`View: 2D` / `View: 3D` button or `V` key) sharing the same camera center and zoom.
+  - Real explored chunks seamlessly override speculative seed terrain so player builds remain visible over the surrounding world.
 
 ---
 
-## Controls (In-Game 3D Map)
+## Controls (In-Game Map)
 
 | Input | Action |
 | :--- | :--- |
-| `M` | Open / close fullscreen 3D World Map |
-| `Left Mouse Drag` | Orbit camera rotation (`yaw` / `pitch`) |
+| `M` | Open / close fullscreen 2D/3D World Map |
+| `V` (or `View: 2D/3D` button) | Toggle between 2D top-down map and 3D perspective terrain |
+| `Left Mouse Drag` | Pan in 2D mode / Orbit (`yaw` / `pitch`) in 3D mode |
 | `Right / Middle Mouse Drag` or `WASD` / `Arrows` | Smooth horizontal panning across the world |
-| `Mouse Wheel` or `Q` / `E` / `-` / `=` | Exponential zoom (`16m` .. `1536m`) with automatic chunk LOD `0..4` |
+| `Mouse Wheel` or `Q` / `E` / `-` / `=` | Exponential zoom (`16m` .. `4096m`) with automatic 3D LOD `0..4` |
 | `Space` / `Home` | Re-center camera on player |
 | `R` | Re-center on player & reset default North-up view |
 
@@ -36,16 +41,15 @@
 rustmap3d/
 ├── rust-core/             # Native Rust workspace (100% safe Rust outside map-ffi)
 │   ├── map-core/          # Coordinates, dimensions, RM3B batch wire codec, surface slicer, LRU + mesh epochs
-│   ├── map-gen/           # World seed parsing (Java hashCode parity) & SplitMix64 chunk seeding
+│   ├── map-gen/           # Deterministic noise, biomes & rayon parallel seed terrain generator
 │   ├── map-mesh/          # 28-byte Vertex, LOD 0..4, greedy 3D surface mesher & 3D player marker
-│   └── map-ffi/           # Panic-safe C-ABI v3 cdylib with zero-copy mesh pointers & leak tracking
-├── minecraft-mod/         # Fabric 1.21.4 client mod
-│   ├── src/main/          # Java 21 bytecode: WorldMap3dScreen, OpenGL 3D renderer, VRAM manager, camera
-│   ├── src/ffm/           # Java 22 bytecode: finalized java.lang.foreign (JEP 454) bridge
-│   └── src/test/          # JUnit 5 FFM, zero-VRAM-leak lifecycle, and 3D camera matrix tests
+│   └── map-ffi/           # Panic-safe C-ABI v4 cdylib (seed gen, parallel 2D RGBA renderer, zero-copy meshes)
+├── minecraft-mod/         # Fabric 26.4.1 client mod (--release 25, Java 25–27 compatible)
+│   ├── src/main/          # WorldMap3dScreen (2D/3D + seed/radius UI), RenderPearl 2D/3D renderers, FFM bridge
+│   └── src/test/          # JUnit 5 FFM (ABI v4), speculative gen, 2D render, GPU lifecycle & camera tests
 └── docs/
-    ├── en/                # Architecture & FFI ABI v3 specification (English)
-    └── ru/                # Архитектура и спецификация FFI ABI v3 (Русский)
+    ├── en/                # Architecture & FFI ABI documentation (English)
+    └── ru/                # Архитектура и спецификация FFI ABI (Русский)
 ```
 
 ---
@@ -54,10 +58,9 @@ rustmap3d/
 
 | Component | Requirement | Notes |
 | :--- | :--- | :--- |
-| **Minecraft** | `1.21.4` + Fabric Loader `>= 0.16.9` + Fabric API | Client-side only |
-| **Java (Runtime)** | **Java 22+** recommended (`Java 21` gracefully degrades) | Finalized FFM API (JEP 454) requires Java 22+. Add `--enable-native-access=ALL-UNNAMED` to JVM args to silence restricted-call warnings. |
-| **Java (Build)** | JDK `22`–`27` | Compiles `main` with `--release 21` and `ffm` with `--release 22` |
-| **Rust** | Stable `>= 1.85` (Edition 2024) + Nightly (`miri`) | Plus `cargo-mutants` for mutation testing |
+| **Minecraft** | `26.4.1` + Fabric Loader `>= 0.20.1` + Fabric API `0.170.1+26.4.1` | Client-side only, Vulkan & OpenGL |
+| **Java (Runtime & Build)** | **Java 25–27** | Compiled with `--release 25`; runs out of the box without `--enable-native-access=ALL-UNNAMED` |
+| **Rust** | Stable `>= 1.85` (Edition 2024) | Plus `rayon` for multi-threaded generation & 2D rendering |
 
 ---
 
@@ -70,8 +73,6 @@ cd rust-core
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo +nightly miri test --workspace
-cargo mutants --workspace
 ```
 
 ### 2. Fabric Mod (`minecraft-mod/`)
@@ -86,7 +87,7 @@ cd minecraft-mod
 ## Documentation
 
 - [Architecture Overview](docs/en/architecture.md)
-- [C-ABI v3 & Java FFM Contract](docs/en/ffi-abi.md)
+- [C-ABI & Java FFM Contract](docs/en/ffi-abi.md)
 
 ## License
 

@@ -1,5 +1,5 @@
 plugins {
-	id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
 }
 
 version = project.mod_version
@@ -9,45 +9,18 @@ base {
 	archivesName = project.archives_base_name
 }
 
-// ---------------------------------------------------------------------------
-// Source sets
-//   main : Java 21 bytecode (Minecraft 1.21.4 baseline). No java.lang.foreign usage.
-//   ffm  : Java 22 bytecode. The only code touching the finalized FFM API (JEP 454);
-//          loaded reflectively by main only when running on Java 22+.
-// ---------------------------------------------------------------------------
-sourceSets {
-	ffm {
-		compileClasspath += sourceSets.main.output
-		runtimeClasspath += sourceSets.main.output
-	}
-	main {
-		runtimeClasspath += sourceSets.ffm.output
-	}
-	test {
-		compileClasspath += sourceSets.ffm.output
-		runtimeClasspath += sourceSets.ffm.output
-	}
-}
-
 loom {
 	mods {
 		"rustmap3d" {
 			sourceSet sourceSets.main
-			sourceSet sourceSets.ffm
-		}
-	}
-	runs {
-		client {
-			vmArg '--enable-native-access=ALL-UNNAMED'
 		}
 	}
 }
 
 dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
-	mappings loom.officialMojangMappings()
-	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 
 	testImplementation platform("org.junit:junit-bom:${project.junit_version}")
 	testImplementation 'org.junit.jupiter:junit-jupiter'
@@ -92,22 +65,21 @@ processResources {
 }
 
 // ---------------------------------------------------------------------------
-// Java compilation
+// Java 25 bytecode (compatible with Java 25, 26, and 27 runtimes; finalized FFM API).
 // ---------------------------------------------------------------------------
 tasks.withType(JavaCompile).configureEach {
 	options.encoding = 'UTF-8'
-	options.compilerArgs += ['-Xlint:all', '-Xlint:-processing', '-Xlint:-serial', '-Werror']
-	options.release = (name in ['compileFfmJava', 'compileTestJava']) ? 22 : 21
+	options.compilerArgs += ['-Xlint:all', '-Xlint:-processing', '-Xlint:-serial', '-Xlint:-classfile', '-Werror']
+	options.release = 25
 }
 
 java {
 	withSourcesJar()
-	sourceCompatibility = JavaVersion.VERSION_21
-	targetCompatibility = JavaVersion.VERSION_21
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
 }
 
 jar {
-	from sourceSets.ffm.output
 	def projectName = project.name
 	inputs.property 'projectName', projectName
 	from(licenseFile) {
@@ -115,19 +87,14 @@ jar {
 	}
 }
 
-sourcesJar {
-	from sourceSets.ffm.allSource
-}
-
 // ---------------------------------------------------------------------------
-// Tests: exercise the real native library through the FFM bridge.
+// Tests: exercise the real native library through FFM without --enable-native-access.
 // ---------------------------------------------------------------------------
 test {
 	useJUnitPlatform()
 	dependsOn cargoBuild
 	systemProperty 'rustmap3d.test.nativeLib', nativeLibFile.asFile.absolutePath
 	systemProperty 'joml.nounsafe', 'true'
-	jvmArgs '--enable-native-access=ALL-UNNAMED'
 	testLogging {
 		events 'passed', 'skipped', 'failed'
 		exceptionFormat = 'full'

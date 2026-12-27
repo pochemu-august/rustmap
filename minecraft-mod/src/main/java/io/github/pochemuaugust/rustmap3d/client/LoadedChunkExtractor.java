@@ -13,6 +13,7 @@ import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockColors;
+import net.minecraft.client.color.block.BlockTintSource;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
@@ -63,25 +64,22 @@ public final class LoadedChunkExtractor {
     /** Queues a newly loaded client chunk for background batch extraction. */
     public void onChunkLoad(ClientLevel level, LevelChunk chunk) {
         ensureSameDimension(level);
-        long packed = chunk.getPos().toLong();
+        long packed = chunk.getPos().pack();
         this.syncedLoaded.remove(packed);
         this.pendingQueue.add(packed);
     }
 
     /**
-     * Handles client chunk unload: drops unextracted chunks from the pending queue immediately and
-     * removes the chunk from the native cache so evicted/unloaded chunks release their VRAM buffers.
+     * Handles client chunk unload: drops unextracted chunks from the pending queue while keeping
+     * already-explored chunks cached in Rust so player builds stay overlaid over speculative
+     * seed terrain.
      */
-    public void onChunkUnload(ClientLevel level, LevelChunk chunk, NativeBridge bridge) {
-        String dimKey = level.dimension().location().toString();
-        long packed = chunk.getPos().toLong();
+    public void onChunkUnload(ClientLevel level, LevelChunk chunk) {
+        String dimKey = level.dimension().identifier().toString();
+        long packed = chunk.getPos().pack();
         if (dimKey.equals(this.trackedDimensionKey)) {
             this.pendingQueue.remove(packed);
             this.syncedLoaded.remove(packed);
-        }
-        if (bridge != null) {
-            int dimId = resolveDimensionId(bridge, dimKey);
-            bridge.removeChunk(dimId, chunk.getPos().x, chunk.getPos().z);
         }
     }
 
@@ -116,7 +114,7 @@ public final class LoadedChunkExtractor {
         this.tickCounter++;
         if (this.tickCounter >= ACTIVE_CHUNK_REFRESH_TICKS) {
             this.tickCounter = 0;
-            this.pendingQueue.add(ChunkPos.asLong(playerChunkX, playerChunkZ));
+            this.pendingQueue.add(ChunkPos.pack(playerChunkX, playerChunkZ));
         }
 
         if (this.pendingQueue.isEmpty()) {
@@ -147,7 +145,7 @@ public final class LoadedChunkExtractor {
     }
 
     private void ensureSameDimension(ClientLevel level) {
-        String key = level.dimension().location().toString();
+        String key = level.dimension().identifier().toString();
         if (!key.equals(this.trackedDimensionKey)) {
             this.pendingQueue.clear();
             this.syncedLoaded.clear();
@@ -163,7 +161,7 @@ public final class LoadedChunkExtractor {
             for (int dx = -DISCOVERY_RADIUS; dx <= DISCOVERY_RADIUS; dx++) {
                 int cx = centerX + dx;
                 int cz = centerZ + dz;
-                long packed = ChunkPos.asLong(cx, cz);
+                long packed = ChunkPos.pack(cx, cz);
                 if (this.syncedLoaded.contains(packed) || this.pendingQueue.contains(packed)) {
                     continue;
                 }
@@ -285,16 +283,25 @@ public final class LoadedChunkExtractor {
         if (state.isAir()) {
             return VoxelMaterial.AIR;
         }
-        MapColor mapColor = state.getMapColor(level, pos);
         boolean isFluid = !state.getFluidState().isEmpty();
+        // Ignore decorative non-full blocks (tall grass, flowers, ferns, saplings, bushes, torches,
+        // carpets, snow layers) so surface terrain stays clean without "green spikes".
+        if (!isFluid && !state.isCollisionShapeFullBlock(level, pos)) {
+            return VoxelMaterial.AIR;
+        }
+        MapColor mapColor = state.getMapColor(level, pos);
         if (mapColor == MapColor.NONE && !isFluid) {
             return VoxelMaterial.AIR;
         }
 
         int rgb = mapColor.col;
-        int tint = blockColors.getColor(state, level, pos, 0);
-        if (tint != -1 && (rgb == MapColor.GRASS.col || rgb == MapColor.PLANT.col || rgb == MapColor.WATER.col)) {
-            rgb = tint & 0xFFFFFF;
+        BlockTintSource tintSource = blockColors.getTintSource(state, 0);
+        if (tintSource != null
+                && (rgb == MapColor.GRASS.col || rgb == MapColor.PLANT.col || rgb == MapColor.WATER.col)) {
+            int tint = tintSource.colorInWorld(state, level, pos);
+            if (tint != -1) {
+                rgb = tint & 0xFFFFFF;
+            }
         } else if (rgb == 0 && isFluid) {
             rgb = MapColor.WATER.col;
         }

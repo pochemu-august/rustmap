@@ -1,8 +1,8 @@
-//! Deterministic, seed-based speculative terrain generation.
-//!
-//! Phase 0 provides only the seed handling and deterministic hashing primitives that the
-//! terrain generator (Phase 4) is built upon.
+//! Deterministic, seed-based multi-threaded speculative terrain generation.
 
+pub mod noise;
 pub mod seed;
+pub mod terrain;
 
 pub use seed::{WorldSeed, chunk_seed, java_string_hash, splitmix64};
+pub use terrain::{generate_chunks_parallel, generate_surface_chunk};

@@ -3,7 +3,7 @@
 	"id": "rustmap3d",
 	"version": "${version}",
 	"name": "RustMap3D",
-	"description": "Interactive in-game 3D world map powered by a native Rust engine via the Java FFM API.",
+	"description": "Interactive in-game 2D/3D world map powered by a native Rust engine via the Java FFM API.",
 	"authors": [
 		"pochemu-august"
 	],
@@ -20,9 +20,9 @@
 		]
 	},
 	"depends": {
-		"fabricloader": ">=0.16.9",
-		"minecraft": "~1.21.4",
-		"java": ">=21",
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.4.1",
+		"java": ">=25",
 		"fabric-api": "*"
 	}
 }
