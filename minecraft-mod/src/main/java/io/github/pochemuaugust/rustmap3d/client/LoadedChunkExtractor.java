@@ -25,77 +25,176 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.material.MapColor;
 
 /**
- * Extracts loaded client chunks around the player into a compact {@code RM3B} binary batch and
- * flushes them to the Rust core in a single FFI call.
+ * Event-driven, tick-budgeted loaded chunk extractor.
+ *
+ * <p>{@code ClientChunkEvents.CHUNK_LOAD} and {@code CHUNK_UNLOAD} feed {@link #onChunkLoad} and
+ * {@link #onChunkUnload}, while {@link #tick} drains at most {@link #MAX_CHUNKS_PER_TICK} nearest
+ * chunks per client tick so entering a world or flying fast never causes frame-time spikes.
  */
 @Environment(EnvType.CLIENT)
 public final class LoadedChunkExtractor {
-    /** Default Chebyshev radius (in chunks) around the player synced per batch pass. */
-    public static final int DEFAULT_SYNC_RADIUS = 4;
-    /** Maximum chunks encoded into one batch call to keep client tick latency minimal. */
-    public static final int MAX_CHUNKS_PER_SYNC = 25;
+    /** Strict per-tick extraction budget (4 chunks/tick = 80 chunks/sec at 20 TPS, &lt;0.5 ms/tick). */
+    public static final int MAX_CHUNKS_PER_TICK = 4;
+    /** Discovery radius (in chunks) scanned around the player for pre-loaded spawn chunks. */
+    public static final int DISCOVERY_RADIUS = 8;
+    /** Interval (in client ticks) between automatic re-snapshots of the player's current chunk. */
+    private static final int ACTIVE_CHUNK_REFRESH_TICKS = 40;
 
     private final ChunkBatchWriter batchWriter = new ChunkBatchWriter(64 * 1024);
-    private final Set<SyncedChunkKey> syncedChunks = new HashSet<>();
+    private final Set<Long> pendingQueue = new HashSet<>();
+    private final Set<Long> syncedLoaded = new HashSet<>();
 
-    private record SyncedChunkKey(int dimensionId, long packedChunkPos) {
+    private String trackedDimensionKey = "";
+    private int lastDiscoveryChunkX = Integer.MIN_VALUE;
+    private int lastDiscoveryChunkZ = Integer.MIN_VALUE;
+    private int tickCounter;
+
+    /** Clears all queued and synced chunk markers (called on dimension switch or disconnect). */
+    public void reset() {
+        this.pendingQueue.clear();
+        this.syncedLoaded.clear();
+        this.batchWriter.reset();
+        this.trackedDimensionKey = "";
+        this.lastDiscoveryChunkX = Integer.MIN_VALUE;
+        this.lastDiscoveryChunkZ = Integer.MIN_VALUE;
+        this.tickCounter = 0;
     }
 
-    /** Clears tracking state (called on world/server disconnect). */
-    public void reset() {
-        this.syncedChunks.clear();
-        this.batchWriter.reset();
+    /** Queues a newly loaded client chunk for background batch extraction. */
+    public void onChunkLoad(ClientLevel level, LevelChunk chunk) {
+        ensureSameDimension(level);
+        long packed = chunk.getPos().toLong();
+        this.syncedLoaded.remove(packed);
+        this.pendingQueue.add(packed);
     }
 
     /**
-     * Scans loaded chunks within {@code radius} of {@code (centerChunkX, centerChunkZ)}, encodes up
-     * to {@link #MAX_CHUNKS_PER_SYNC} unsynced chunks into one binary packet, and ingests them via
-     * {@link NativeBridge#ingestChunks(byte[])}.
-     *
-     * @return number of chunks ingested in this pass
+     * Handles client chunk unload: drops unextracted chunks from the pending queue immediately and
+     * removes the chunk from the native cache so evicted/unloaded chunks release their VRAM buffers.
      */
-    public int syncAroundPlayer(
+    public void onChunkUnload(ClientLevel level, LevelChunk chunk, NativeBridge bridge) {
+        String dimKey = level.dimension().location().toString();
+        long packed = chunk.getPos().toLong();
+        if (dimKey.equals(this.trackedDimensionKey)) {
+            this.pendingQueue.remove(packed);
+            this.syncedLoaded.remove(packed);
+        }
+        if (bridge != null) {
+            int dimId = resolveDimensionId(bridge, dimKey);
+            bridge.removeChunk(dimId, chunk.getPos().x, chunk.getPos().z);
+        }
+    }
+
+    /** Number of loaded chunks currently waiting in the extraction queue. */
+    public int pendingCount() {
+        return this.pendingQueue.size();
+    }
+
+    /**
+     * Runs one tick-budgeted extraction pass (at most {@link #MAX_CHUNKS_PER_TICK} chunks).
+     *
+     * @return number of chunks ingested into the native core during this tick
+     */
+    public int tick(
             Minecraft client,
             ClientLevel level,
             NativeBridge bridge,
-            int dimensionId,
-            int centerChunkX,
-            int centerChunkZ,
-            int radius
+            int playerChunkX,
+            int playerChunkZ
     ) {
+        ensureSameDimension(level);
+        int dimId = resolveDimensionId(bridge, this.trackedDimensionKey);
+
+        // When entering a world or crossing into a new chunk, discover any already-loaded chunks
+        // within DISCOVERY_RADIUS that may have loaded before the listener attached.
+        if (playerChunkX != this.lastDiscoveryChunkX || playerChunkZ != this.lastDiscoveryChunkZ) {
+            this.lastDiscoveryChunkX = playerChunkX;
+            this.lastDiscoveryChunkZ = playerChunkZ;
+            discoverLoadedNeighborhood(level.getChunkSource(), playerChunkX, playerChunkZ);
+        }
+
+        this.tickCounter++;
+        if (this.tickCounter >= ACTIVE_CHUNK_REFRESH_TICKS) {
+            this.tickCounter = 0;
+            this.pendingQueue.add(ChunkPos.asLong(playerChunkX, playerChunkZ));
+        }
+
+        if (this.pendingQueue.isEmpty()) {
+            return 0;
+        }
+
         ClientChunkCache chunkSource = level.getChunkSource();
         BlockColors blockColors = client.getBlockColors();
         this.batchWriter.reset();
 
-        // Always re-snapshot the player's current chunk so local block edits show up immediately.
-        this.syncedChunks.remove(new SyncedChunkKey(dimensionId, ChunkPos.asLong(centerChunkX, centerChunkZ)));
-
-        for (int r = 0; r <= radius && this.batchWriter.chunkCount() < MAX_CHUNKS_PER_SYNC; r++) {
-            for (int dz = -r; dz <= r && this.batchWriter.chunkCount() < MAX_CHUNKS_PER_SYNC; dz++) {
-                for (int dx = -r; dx <= r && this.batchWriter.chunkCount() < MAX_CHUNKS_PER_SYNC; dx++) {
-                    if (Math.max(Math.abs(dx), Math.abs(dz)) != r) {
-                        continue;
-                    }
-                    int cx = centerChunkX + dx;
-                    int cz = centerChunkZ + dz;
-                    SyncedChunkKey key = new SyncedChunkKey(dimensionId, ChunkPos.asLong(cx, cz));
-                    if (this.syncedChunks.contains(key)) {
-                        continue;
-                    }
-                    LevelChunk chunk = chunkSource.getChunk(cx, cz, ChunkStatus.FULL, false);
-                    if (chunk == null) {
-                        continue;
-                    }
-                    encodeLoadedChunk(level, blockColors, chunk, dimensionId, cx, cz);
-                    this.syncedChunks.add(key);
-                }
+        while (this.batchWriter.chunkCount() < MAX_CHUNKS_PER_TICK && !this.pendingQueue.isEmpty()) {
+            long nearest = popNearestPending(playerChunkX, playerChunkZ);
+            int cx = ChunkPos.getX(nearest);
+            int cz = ChunkPos.getZ(nearest);
+            LevelChunk chunk = chunkSource.getChunk(cx, cz, ChunkStatus.FULL, false);
+            if (chunk == null) {
+                this.syncedLoaded.remove(nearest);
+                continue;
             }
+            encodeLoadedChunk(level, blockColors, chunk, dimId, cx, cz);
+            this.syncedLoaded.add(nearest);
         }
 
         if (this.batchWriter.chunkCount() == 0) {
             return 0;
         }
         return bridge.ingestChunks(this.batchWriter.toByteArray());
+    }
+
+    private void ensureSameDimension(ClientLevel level) {
+        String key = level.dimension().location().toString();
+        if (!key.equals(this.trackedDimensionKey)) {
+            this.pendingQueue.clear();
+            this.syncedLoaded.clear();
+            this.trackedDimensionKey = key;
+            this.lastDiscoveryChunkX = Integer.MIN_VALUE;
+            this.lastDiscoveryChunkZ = Integer.MIN_VALUE;
+            this.tickCounter = 0;
+        }
+    }
+
+    private void discoverLoadedNeighborhood(ClientChunkCache source, int centerX, int centerZ) {
+        for (int dz = -DISCOVERY_RADIUS; dz <= DISCOVERY_RADIUS; dz++) {
+            for (int dx = -DISCOVERY_RADIUS; dx <= DISCOVERY_RADIUS; dx++) {
+                int cx = centerX + dx;
+                int cz = centerZ + dz;
+                long packed = ChunkPos.asLong(cx, cz);
+                if (this.syncedLoaded.contains(packed) || this.pendingQueue.contains(packed)) {
+                    continue;
+                }
+                if (source.getChunk(cx, cz, ChunkStatus.FULL, false) != null) {
+                    this.pendingQueue.add(packed);
+                }
+            }
+        }
+    }
+
+    private long popNearestPending(int centerX, int centerZ) {
+        long bestPacked = 0L;
+        long bestDistSq = Long.MAX_VALUE;
+        boolean found = false;
+        for (long candidate : this.pendingQueue) {
+            long dx = (long) ChunkPos.getX(candidate) - centerX;
+            long dz = (long) ChunkPos.getZ(candidate) - centerZ;
+            long distSq = dx * dx + dz * dz;
+            if (!found || distSq < bestDistSq) {
+                bestDistSq = distSq;
+                bestPacked = candidate;
+                found = true;
+            }
+        }
+        this.pendingQueue.remove(bestPacked);
+        return bestPacked;
+    }
+
+    static int resolveDimensionId(NativeBridge bridge, String dimKey) {
+        int id = bridge.dimensionFromKey(dimKey);
+        return id >= 0 ? id : 0;
     }
 
     private void encodeLoadedChunk(

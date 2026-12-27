@@ -1,4 +1,4 @@
-//! Bounded LRU chunk cache with automatic 4-neighbour dirty invalidation.
+//! Bounded LRU chunk cache with automatic 4-neighbour dirty invalidation and mesh epochs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,6 +24,15 @@ pub struct NeighborSurfaces<'a> {
     pub east: Option<&'a SurfaceChunk>,
 }
 
+/// Metadata for a cached chunk used by the GPU renderer to detect stale VRAM buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResidentChunk {
+    /// Chunk coordinates.
+    pub pos: ChunkPos,
+    /// Monotonic epoch bumped whenever this chunk's own surface OR any cardinal neighbour changes.
+    pub mesh_epoch: u64,
+}
+
 /// Diagnostic counters of a [`WorldCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
@@ -44,6 +53,7 @@ struct Entry {
     data: ChunkData,
     surface: SurfaceChunk,
     revision: u64,
+    mesh_epoch: u64,
     last_access: u64,
 }
 
@@ -63,6 +73,7 @@ pub struct UpsertOutcome {
 pub struct WorldCache {
     max_chunks: usize,
     clock: u64,
+    epoch_counter: u64,
     entries: BTreeMap<ChunkKey, Entry>,
     dirty: BTreeSet<ChunkKey>,
     hits: u64,
@@ -76,6 +87,7 @@ impl WorldCache {
         Self {
             max_chunks: max_chunks.max(1),
             clock: 0,
+            epoch_counter: 0,
             entries: BTreeMap::new(),
             dirty: BTreeSet::new(),
             hits: 0,
@@ -105,6 +117,11 @@ impl WorldCache {
         self.clock
     }
 
+    fn next_epoch(&mut self) -> u64 {
+        self.epoch_counter += 1;
+        self.epoch_counter
+    }
+
     /// Inserts or replaces a chunk, extracting its surface and marking affected neighbours dirty.
     pub fn upsert(&mut self, chunk: ChunkData) -> UpsertOutcome {
         let key = (chunk.dimension(), chunk.pos());
@@ -120,12 +137,14 @@ impl WorldCache {
             existing.last_access = tick;
             changed
         } else {
+            let initial_epoch = self.next_epoch();
             self.entries.insert(
                 key,
                 Entry {
                     data: chunk,
                     surface: new_surface,
                     revision: 1,
+                    mesh_epoch: initial_epoch,
                     last_access: tick,
                 },
             );
@@ -137,15 +156,15 @@ impl WorldCache {
         }
 
         let mut evicted = None;
-        if self.entries.len() > self.max_chunks {
-            if let Some((&lru_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_access) {
-                self.entries.remove(&lru_key);
-                self.dirty.remove(&lru_key);
-                self.evictions += 1;
-                evicted = Some(lru_key);
-                push_unique(&mut invalidated, lru_key);
-                self.mark_loaded_neighbors_dirty(lru_key, &mut invalidated);
-            }
+        if self.entries.len() > self.max_chunks
+            && let Some((&lru_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_access)
+        {
+            self.entries.remove(&lru_key);
+            self.dirty.remove(&lru_key);
+            self.evictions += 1;
+            evicted = Some(lru_key);
+            push_unique(&mut invalidated, lru_key);
+            self.mark_loaded_neighbors_dirty(lru_key, &mut invalidated);
         }
 
         UpsertOutcome {
@@ -153,6 +172,44 @@ impl WorldCache {
             invalidated,
             evicted,
         }
+    }
+
+    /// Removes `(dimension, pos)` if present, invalidating and bumping `mesh_epoch` on its
+    /// loaded cardinal neighbours. Returns all invalidated keys (empty if absent).
+    pub fn remove(&mut self, dimension: Dimension, pos: ChunkPos) -> Vec<ChunkKey> {
+        let key = (dimension, pos);
+        if self.entries.remove(&key).is_none() {
+            return Vec::new();
+        }
+        self.dirty.remove(&key);
+        let mut invalidated = vec![key];
+        self.mark_loaded_neighbors_dirty(key, &mut invalidated);
+        invalidated
+    }
+
+    /// Number of cached chunks belonging to `dimension`.
+    pub fn resident_count(&self, dimension: Dimension) -> usize {
+        self.dimension_range(dimension).count()
+    }
+
+    /// Returns all cached chunks in `dimension` ordered by [`ChunkPos`] along with their current
+    /// [`ResidentChunk::mesh_epoch`].
+    pub fn resident_chunks(&self, dimension: Dimension) -> Vec<ResidentChunk> {
+        self.dimension_range(dimension)
+            .map(|(&(_, pos), entry)| ResidentChunk {
+                pos,
+                mesh_epoch: entry.mesh_epoch,
+            })
+            .collect()
+    }
+
+    fn dimension_range(
+        &self,
+        dimension: Dimension,
+    ) -> std::collections::btree_map::Range<'_, ChunkKey, Entry> {
+        let min = (dimension, ChunkPos::new(i32::MIN, i32::MIN));
+        let max = (dimension, ChunkPos::new(i32::MAX, i32::MAX));
+        self.entries.range(min..=max)
     }
 
     /// Looks up a chunk surface, updating its LRU timestamp and hit/miss counters.
@@ -185,6 +242,11 @@ impl WorldCache {
         self.entries.get(&(dimension, pos)).map(|e| e.revision)
     }
 
+    /// Current `mesh_epoch` of a cached chunk (`>= 1`), or `None` if absent.
+    pub fn mesh_epoch(&self, dimension: Dimension, pos: ChunkPos) -> Option<u64> {
+        self.entries.get(&(dimension, pos)).map(|e| e.mesh_epoch)
+    }
+
     /// Gathers the four cardinal neighbour surfaces currently present in the cache.
     pub fn neighbors(&self, dimension: Dimension, pos: ChunkPos) -> NeighborSurfaces<'_> {
         NeighborSurfaces {
@@ -208,6 +270,7 @@ impl WorldCache {
     /// Drops all cached chunks, dirty flags, and resets counters.
     pub fn clear(&mut self) {
         self.clock = 0;
+        self.epoch_counter = 0;
         self.entries.clear();
         self.dirty.clear();
         self.hits = 0;
@@ -215,9 +278,19 @@ impl WorldCache {
         self.evictions = 0;
     }
 
+    fn bump_epoch_and_dirty(&mut self, key: ChunkKey, invalidated: &mut Vec<ChunkKey>) {
+        if self.entries.contains_key(&key) {
+            let epoch = self.next_epoch();
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.mesh_epoch = epoch;
+            }
+            self.dirty.insert(key);
+            push_unique(invalidated, key);
+        }
+    }
+
     fn mark_dirty_with_neighbors(&mut self, key: ChunkKey, invalidated: &mut Vec<ChunkKey>) {
-        self.dirty.insert(key);
-        push_unique(invalidated, key);
+        self.bump_epoch_and_dirty(key, invalidated);
         self.mark_loaded_neighbors_dirty(key, invalidated);
     }
 
@@ -230,11 +303,7 @@ impl WorldCache {
             ChunkPos::new(pos.x + 1, pos.z),
         ];
         for npos in neighbors {
-            let nkey = (dim, npos);
-            if self.entries.contains_key(&nkey) {
-                self.dirty.insert(nkey);
-                push_unique(invalidated, nkey);
-            }
+            self.bump_epoch_and_dirty((dim, npos), invalidated);
         }
     }
 }
@@ -270,39 +339,85 @@ mod tests {
     }
 
     #[test]
-    fn invalidates_all_four_cardinal_neighbors_on_change_but_not_identical_reinsert() {
+    fn invalidates_all_four_cardinal_neighbors_and_bumps_mesh_epochs() {
         let mut cache = WorldCache::new(16);
         let dim = Dimension::Overworld;
         for (x, z) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
             cache.upsert(solid_chunk(dim, x, z, 0, 0xFF11_1111));
             assert!(cache.clear_dirty(dim, ChunkPos::new(x, z)));
         }
-        assert_eq!(cache.stats().dirty_chunks, 0);
+        let north_epoch_before = cache.mesh_epoch(dim, ChunkPos::new(0, -1)).unwrap();
 
-        // Insert center (0, 0): center + all 4 loaded neighbors must become dirty.
         let out = cache.upsert(solid_chunk(dim, 0, 0, 0, 0xFF22_2222));
         assert!(out.surface_changed);
         assert_eq!(out.evicted, None);
         assert_eq!(out.invalidated.len(), 5);
+        let north_epoch_after = cache.mesh_epoch(dim, ChunkPos::new(0, -1)).unwrap();
+        assert!(north_epoch_after > north_epoch_before);
+
         for (x, z) in [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)] {
             assert!(cache.is_dirty(dim, ChunkPos::new(x, z)), "({x}, {z})");
             assert!(cache.clear_dirty(dim, ChunkPos::new(x, z)));
+            assert!(!cache.clear_dirty(dim, ChunkPos::new(x, z)));
         }
 
-        // Re-inserting identical surface bumps revision without dirtying anything!
+        // Identical surface re-insert does NOT bump mesh_epoch!
+        let center_epoch = cache.mesh_epoch(dim, ChunkPos::new(0, 0)).unwrap();
         let same = cache.upsert(solid_chunk(dim, 0, 0, 0, 0xFF22_2222));
         assert!(!same.surface_changed);
         assert_eq!(same.invalidated, Vec::<ChunkKey>::new());
-        assert_eq!(cache.stats().dirty_chunks, 0);
+        assert_eq!(
+            cache.mesh_epoch(dim, ChunkPos::new(0, 0)),
+            Some(center_epoch)
+        );
         assert_eq!(cache.revision(dim, ChunkPos::new(0, 0)), Some(2));
         assert!(cache.peek_chunk(dim, ChunkPos::new(0, 0)).is_some());
 
-        // Neighbors lookup returns all 4 cardinal directions distinctly.
         let nb = cache.neighbors(dim, ChunkPos::new(0, 0));
         assert_eq!(nb.north.unwrap().pos(), ChunkPos::new(0, -1));
         assert_eq!(nb.south.unwrap().pos(), ChunkPos::new(0, 1));
         assert_eq!(nb.west.unwrap().pos(), ChunkPos::new(-1, 0));
         assert_eq!(nb.east.unwrap().pos(), ChunkPos::new(1, 0));
+    }
+
+    #[test]
+    fn resident_listing_filters_by_dimension_and_remove_updates_neighbors() {
+        let mut cache = WorldCache::new(16);
+        cache.upsert(solid_chunk(Dimension::Overworld, 0, 0, 0, 1));
+        cache.upsert(solid_chunk(Dimension::Overworld, 1, 0, 0, 2));
+        cache.upsert(solid_chunk(Dimension::Nether, 5, 5, 0, 3));
+
+        assert_eq!(cache.resident_count(Dimension::Overworld), 2);
+        assert_eq!(cache.resident_count(Dimension::Nether), 1);
+        assert_eq!(cache.resident_count(Dimension::End), 0);
+
+        let ow = cache.resident_chunks(Dimension::Overworld);
+        assert_eq!(ow.len(), 2);
+        assert_eq!(ow[0].pos, ChunkPos::new(0, 0));
+        assert_eq!(ow[1].pos, ChunkPos::new(1, 0));
+
+        cache.clear_dirty(Dimension::Overworld, ChunkPos::new(0, 0));
+        let epoch_00 = cache
+            .mesh_epoch(Dimension::Overworld, ChunkPos::new(0, 0))
+            .unwrap();
+
+        // Removing absent chunk returns empty Vec.
+        assert_eq!(
+            cache.remove(Dimension::Overworld, ChunkPos::new(9, 9)),
+            Vec::<ChunkKey>::new()
+        );
+
+        // Removing (1, 0) invalidates (1, 0) and its West neighbour (0, 0), bumping (0, 0)'s epoch!
+        let inv = cache.remove(Dimension::Overworld, ChunkPos::new(1, 0));
+        assert_eq!(inv.len(), 2);
+        assert_eq!(cache.resident_count(Dimension::Overworld), 1);
+        assert!(cache.is_dirty(Dimension::Overworld, ChunkPos::new(0, 0)));
+        assert!(
+            cache
+                .mesh_epoch(Dimension::Overworld, ChunkPos::new(0, 0))
+                .unwrap()
+                > epoch_00
+        );
     }
 
     #[test]
@@ -314,11 +429,9 @@ mod tests {
         cache.clear_dirty(dim, ChunkPos::new(0, 0));
         cache.clear_dirty(dim, ChunkPos::new(1, 0));
 
-        // Touch (0, 0) so (1, 0) becomes the least-recently-used entry!
         assert!(cache.get_surface(dim, ChunkPos::new(0, 0)).is_some());
         assert!(cache.get_surface(dim, ChunkPos::new(9, 9)).is_none());
 
-        // Inserting (0, 1) evicts (1, 0); (0, 0) is neighbor of both (0, 1) and evicted (1, 0).
         let out = cache.upsert(solid_chunk(dim, 0, 1, 0, 3));
         assert_eq!(out.evicted, Some((dim, ChunkPos::new(1, 0))));
         assert!(cache.peek_surface(dim, ChunkPos::new(1, 0)).is_none());

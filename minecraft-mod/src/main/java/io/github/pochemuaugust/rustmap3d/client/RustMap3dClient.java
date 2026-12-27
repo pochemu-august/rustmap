@@ -1,16 +1,15 @@
 package io.github.pochemuaugust.rustmap3d.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import io.github.pochemuaugust.rustmap3d.bridge.CacheStats;
-import io.github.pochemuaugust.rustmap3d.bridge.MeshPayload;
 import io.github.pochemuaugust.rustmap3d.bridge.NativeBridge;
 import io.github.pochemuaugust.rustmap3d.bridge.NativeBridgeException;
 import io.github.pochemuaugust.rustmap3d.bridge.NativeLibraryLoader;
-import io.github.pochemuaugust.rustmap3d.bridge.PlayerInfo;
-import java.util.Optional;
+import io.github.pochemuaugust.rustmap3d.client.render.Map3dRenderer;
+import io.github.pochemuaugust.rustmap3d.client.render.MapCamera;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
@@ -27,10 +26,9 @@ import org.slf4j.LoggerFactory;
 /**
  * Client entrypoint for RustMap3D.
  *
- * <p>In Phase 1, pressing {@code M} updates the player's pose, batches nearby loaded chunks into
- * {@code map-ffi} in a single binary FFM call, builds/fetches the LOD0 3D surface mesh for the
- * player's current chunk, and reports live cache &amp; geometry counts. Phase 2 replaces this
- * action-bar diagnostic with the fullscreen OpenGL 3D world map screen.
+ * <p>Manages the native FFM lifecycle, hooks {@link ClientChunkEvents} into the tick-budgeted
+ * {@link LoadedChunkExtractor}, opens the fullscreen OpenGL {@link WorldMap3dScreen} on {@code M},
+ * and guarantees complete VRAM + native memory cleanup on world disconnect and client shutdown.
  */
 @Environment(EnvType.CLIENT)
 public final class RustMap3dClient implements ClientModInitializer {
@@ -38,6 +36,9 @@ public final class RustMap3dClient implements ClientModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
     private final LoadedChunkExtractor chunkExtractor = new LoadedChunkExtractor();
+    private final MapCamera mapCamera = new MapCamera();
+    private final Map3dRenderer mapRenderer = new Map3dRenderer();
+
     private KeyMapping openMapKey;
     private NativeBridge bridge;
     private String disabledReason;
@@ -53,9 +54,24 @@ public final class RustMap3dClient implements ClientModInitializer {
 
         initNativeBridge();
 
+        ClientChunkEvents.CHUNK_LOAD.register((world, chunk) -> {
+            if (this.bridge != null) {
+                this.chunkExtractor.onChunkLoad(world, chunk);
+            }
+        });
+        ClientChunkEvents.CHUNK_UNLOAD.register((world, chunk) -> {
+            if (this.bridge != null) {
+                try {
+                    this.chunkExtractor.onChunkUnload(world, chunk, this.bridge);
+                } catch (NativeBridgeException e) {
+                    LOGGER.warn("Failed to remove unloaded chunk from native cache", e);
+                }
+            }
+        });
+
         ClientTickEvents.END_CLIENT_TICK.register(this::onEndClientTick);
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> resetWorldState());
-        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> shutdownNativeBridge());
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> shutdownAll());
     }
 
     private void initNativeBridge() {
@@ -83,6 +99,18 @@ public final class RustMap3dClient implements ClientModInitializer {
     }
 
     private void onEndClientTick(Minecraft client) {
+        LocalPlayer player = client.player;
+        ClientLevel level = client.level;
+        if (player != null && level != null && this.bridge != null) {
+            int playerChunkX = ((int) Math.floor(player.getX())) >> 4;
+            int playerChunkZ = ((int) Math.floor(player.getZ())) >> 4;
+            try {
+                this.chunkExtractor.tick(client, level, this.bridge, playerChunkX, playerChunkZ);
+            } catch (NativeBridgeException e) {
+                LOGGER.warn("Background chunk extraction tick failed", e);
+            }
+        }
+
         while (this.openMapKey.consumeClick()) {
             handleMapKeyPress(client);
         }
@@ -115,58 +143,24 @@ public final class RustMap3dClient implements ClientModInitializer {
             return;
         }
 
-        String dimKey = level.dimension().location().toString();
-        int dimId = this.bridge.dimensionFromKey(dimKey);
-        if (dimId < 0) {
-            dimId = 0;
+        if (client.screen instanceof WorldMap3dScreen) {
+            client.setScreen(null);
+            return;
         }
 
-        try {
-            PlayerInfo info = this.bridge.updatePlayer(
-                    player.getX(),
-                    player.getY(),
-                    player.getZ(),
-                    player.getYRot(),
-                    player.getXRot(),
-                    dimId
-            );
-            int ingested = this.chunkExtractor.syncAroundPlayer(
-                    client,
-                    level,
-                    this.bridge,
-                    dimId,
-                    info.chunkX(),
-                    info.chunkZ(),
-                    LoadedChunkExtractor.DEFAULT_SYNC_RADIUS
-            );
-            Optional<MeshPayload> mesh = this.bridge.buildChunkMesh(
-                    dimId,
-                    info.chunkX(),
-                    info.chunkZ(),
-                    0
-            );
-            CacheStats stats = this.bridge.cacheStats();
-            int verts = mesh.map(MeshPayload::vertexCount).orElse(0);
-            int tris = mesh.map(MeshPayload::triangleCount).orElse(0);
-
-            String summary = "chunk (" + info.chunkX() + ", " + info.chunkZ() + ") "
-                    + "ingested +" + ingested + " cached " + stats.cachedChunks()
-                    + " mesh " + verts + "v/" + tris + "t";
-            player.displayClientMessage(
-                    Component.translatable("message.rustmap3d.sync_status", summary),
-                    true
-            );
-        } catch (NativeBridgeException e) {
-            LOGGER.warn("Native map update failed", e);
-            player.displayClientMessage(
-                    Component.translatable("message.rustmap3d.native_unavailable", e.getMessage()),
-                    false
-            );
-        }
+        this.mapCamera.centerOn(player.getX(), player.getY(), player.getZ());
+        client.setScreen(new WorldMap3dScreen(
+                this.bridge,
+                this.mapRenderer,
+                this.mapCamera,
+                this.chunkExtractor,
+                this.openMapKey
+        ));
     }
 
     private void resetWorldState() {
         this.chunkExtractor.reset();
+        this.mapRenderer.releaseWorldVram();
         if (this.bridge != null) {
             try {
                 this.bridge.clearCache();
@@ -176,8 +170,9 @@ public final class RustMap3dClient implements ClientModInitializer {
         }
     }
 
-    private void shutdownNativeBridge() {
+    private void shutdownAll() {
         this.chunkExtractor.reset();
+        this.mapRenderer.close();
         if (this.bridge != null) {
             try {
                 this.bridge.close();

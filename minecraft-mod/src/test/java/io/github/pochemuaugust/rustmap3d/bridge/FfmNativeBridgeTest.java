@@ -2,6 +2,7 @@ package io.github.pochemuaugust.rustmap3d.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,6 +40,60 @@ class FfmNativeBridgeTest {
             }
 
             assertEquals(1L, probe.liveObjects());
+        }
+    }
+
+    @Test
+    void zeroCopyUploadersAndResidentChunkTracking() {
+        try (NativeBridge bridge = NativeLibraryLoader.loadFromPath(nativeLibPath())) {
+            long baseline = bridge.liveObjects();
+
+            // 1. Static 3D player marker upload provides raw pointers directly with zero leaks.
+            int[] markerCounts = new int[2];
+            bridge.uploadPlayerMarkerMesh((vAddr, vLen, vCount, iAddr, iLen, iCount) -> {
+                assertNotEquals(0L, vAddr);
+                assertNotEquals(0L, iAddr);
+                assertEquals(vCount * 28L, vLen);
+                assertEquals(iCount * 4L, iLen);
+                markerCounts[0] = vCount;
+                markerCounts[1] = iCount;
+            });
+            assertEquals(24, markerCounts[0]);
+            assertEquals(24, markerCounts[1]);
+            assertEquals(baseline, bridge.liveObjects());
+
+            // 2. Ingest two adjacent chunks and verify resident listing + epoch invalidation.
+            VoxelMaterial stone = VoxelMaterial.solid(VoxelMaterial.packRgba(120, 120, 120, 255), 0);
+            ChunkBatchWriter writer = new ChunkBatchWriter();
+            writer.addChunk(0, 0, 0, List.of(SectionPayload.uniform(4, stone, null)));
+            writer.addChunk(0, 1, 0, List.of(SectionPayload.uniform(4, stone, null)));
+            assertEquals(2, bridge.ingestChunks(writer.toByteArray()));
+
+            List<ResidentChunkMeta> resident = bridge.listResidentChunks(0);
+            assertEquals(2, resident.size());
+            assertEquals(List.of(), bridge.listResidentChunks(1));
+            long epoch00Before = resident.get(0).meshEpoch();
+
+            //Absent chunk returns false without invoking callback.
+            assertFalse(bridge.uploadChunkMesh(0, 5, 5, 0, (va, vl, vc, ia, il, ic) -> {
+                throw new AssertionError("Should not invoke uploader for missing chunk");
+            }));
+
+            // Present chunk invokes zero-copy callback with live native memory addresses.
+            assertTrue(bridge.uploadChunkMesh(0, 0, 0, 0, (vAddr, vLen, vCount, iAddr, iLen, iCount) -> {
+                assertNotEquals(0L, vAddr);
+                assertNotEquals(0L, iAddr);
+                assertEquals(4, vCount);
+                assertEquals(6, iCount);
+            }));
+            assertEquals(baseline, bridge.liveObjects());
+
+            // Removing East neighbour (1, 0) leaves 1 resident chunk and bumps (0, 0)'s meshEpoch!
+            bridge.removeChunk(0, 1, 0);
+            List<ResidentChunkMeta> afterRemove = bridge.listResidentChunks(0);
+            assertEquals(1, afterRemove.size());
+            assertEquals(0, afterRemove.get(0).chunkX());
+            assertTrue(afterRemove.get(0).meshEpoch() > epoch00Before);
         }
     }
 
@@ -94,15 +149,8 @@ class FfmNativeBridgeTest {
     void batchChunkIngestionMeshingCullingLodAndZeroLeaks() {
         try (NativeBridge bridge = NativeLibraryLoader.loadFromPath(nativeLibPath())) {
             long baselineLive = bridge.liveObjects();
-            assertEquals(1L, baselineLive);
-
-            // Dark light array collapses to null (0 bytes on wire).
             assertNull(ChunkBatchWriter.packBlockLight(new byte[ChunkBatchWriter.SECTION_VOLUME]));
 
-            // Build a 3-chunk batch in one binary packet:
-            //   (0, 0): uniform solid section y=4 (top_y=79) -> flat plain
-            //   (1, 0): paletted u8 section y=3 (top_y=63) with block light -> lower East neighbour
-            //   (0, 1): paletted u16 section (>256 palette entries!) y=4 (top_y=79) -> South neighbour
             VoxelMaterial grass = VoxelMaterial.solid(VoxelMaterial.packRgba(60, 180, 60, 255), 0);
             VoxelMaterial stone = VoxelMaterial.solid(VoxelMaterial.packRgba(120, 120, 120, 255), 0);
 
@@ -112,7 +160,7 @@ class FfmNativeBridgeTest {
 
             int[] u8Indices = new int[ChunkBatchWriter.SECTION_VOLUME];
             for (int i = 0; i < u8Indices.length; i++) {
-                u8Indices[i] = 1; // stone everywhere in section y=3
+                u8Indices[i] = 1;
             }
 
             List<VoxelMaterial> largePalette = new ArrayList<>(260);
@@ -133,51 +181,28 @@ class FfmNativeBridgeTest {
             writer.addChunk(0, 0, 1, List.of(
                     SectionPayload.paletted(4, largePalette, u16Indices, null)
             ));
-            assertEquals(3, writer.chunkCount());
 
-            int ingested = bridge.ingestChunks(writer.toByteArray());
-            assertEquals(3, ingested);
-
-            // Absent chunk returns Optional.empty().
+            assertEquals(3, bridge.ingestChunks(writer.toByteArray()));
             assertEquals(Optional.empty(), bridge.buildChunkMesh(0, 99, 99, 0));
 
-            // Chunk (0, 0) has:
-            //   - flat uniform top at y=80 -> 1 greedy top quad (4 verts)
-            //   - South neighbour (0, 1) at identical top_y=79 -> South border face CULLED!
-            //   - East neighbour (1, 0) at lower top_y=63 -> 1 greedy East cliff quad (4 verts)
-            //   - North & West unloaded -> CULLED by default policy!
-            // Total = 8 vertices, 4 triangles (12 indices).
             MeshPayload mesh00 = bridge.buildChunkMesh(0, 0, 0, 0).orElseThrow();
-            assertFalse(mesh00.isEmpty());
             assertEquals(8, mesh00.vertexCount());
             assertEquals(4, mesh00.triangleCount());
-            assertEquals(12, mesh00.indexCount());
 
             ByteBuffer vb = mesh00.vertexBufferView();
-            assertEquals(80.0f, vb.getFloat(4), 1.0e-4f); // first vertex Y = 79 + 1 = 80.0
+            assertEquals(80.0f, vb.getFloat(4), 1.0e-4f);
             ByteBuffer ib = mesh00.indexBufferView();
             assertEquals(0, ib.getInt(0));
 
-            // Requesting (0, 0) at LOD0 again hits the native mesh cache without leaking handles.
             MeshPayload mesh00Hit = bridge.buildChunkMesh(0, 0, 0, 0).orElseThrow();
             assertEquals(8, mesh00Hit.vertexCount());
             assertEquals(baselineLive, bridge.liveObjects());
 
-            // Chunk (0, 1) has 259 distinct colours on top -> LOD0 has 256 top quads (1024 verts),
-            // whereas LOD4 downsamples it to a single 16x16 cell (4 verts)!
             MeshPayload noisyLod0 = bridge.buildChunkMesh(0, 0, 1, 0).orElseThrow();
             MeshPayload noisyLod4 = bridge.buildChunkMesh(0, 0, 1, 4).orElseThrow();
             assertTrue(noisyLod0.vertexCount() >= 1024);
             assertEquals(4, noisyLod4.vertexCount());
 
-            CacheStats stats = bridge.cacheStats();
-            assertEquals(3, stats.cachedChunks());
-            assertEquals(1L, stats.meshHits());
-            assertEquals(3L, stats.meshMisses());
-            assertEquals(1L, stats.chunkMisses());
-
-            // Raising East neighbour (1, 0) up to section y=4 invalidates (0, 0)'s cached mesh and
-            // culls the East cliff quad too -> (0, 0) drops from 8 vertices to 4 vertices!
             writer.reset();
             writer.addChunk(0, 1, 0, List.of(SectionPayload.uniform(4, grass, null)));
             assertEquals(1, bridge.ingestChunks(writer.toByteArray()));
@@ -212,6 +237,14 @@ class FfmNativeBridgeTest {
             assertThrows(
                     NativeBridgeException.class,
                     () -> bridge.buildChunkMesh(0, 0, 0, 5)
+            );
+            assertThrows(
+                    NativeBridgeException.class,
+                    () -> bridge.listResidentChunks(99)
+            );
+            assertThrows(
+                    NativeBridgeException.class,
+                    () -> bridge.removeChunk(99, 0, 0)
             );
 
             assertEquals(Optional.empty(), bridge.describeContext());

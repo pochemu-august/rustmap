@@ -2,48 +2,37 @@
 
 > **Languages:** English | [Русский](../ru/architecture.md)
 
-## Design Goals
-
-1. **Zero-stutter client frame times:** Chunk extraction encodes entire rings of non-empty 16×16×16 sections into a single compact binary batch (`RM3B` v1) with zero per-block FFI calls. Surface slicing, caching, LOD downsampling, and 3D mesh generation execute inside Rust outside the JVM heap.
-2. **Strict memory safety & deterministic testing:** `map-core`, `map-gen`, and `map-mesh` forbid `unsafe` (`unsafe_code = "deny"`) and avoid thread-pool coupling (`rayon` is kept out of pure algorithms) so `cargo +nightly miri test` and `cargo mutants` validate every core data structure and meshing path deterministically.
-3. **Compact GPU geometry:** `map-mesh` emits chunk-local `f32` positions (`x, z ∈ [0, 16]`, `y` = world elevation) to eliminate floating-point jitter near `±30,000,000`, merges coplanar top faces in 2D and side strips in 1D, culls hidden faces across chunk boundaries, and supports 5 power-of-two LOD levels (`Lod0`..=`Lod4`).
-
----
-
-## Data & Meshing Pipeline (Phase 1)
+## End-to-End Pipeline (Phase 2)
 
 ```mermaid
 flowchart LR
-    MC["ClientLevel Loaded Chunks\n(skip hasOnlyAir sections)"] --> Batch["ChunkBatchWriter\nCompact RM3B Binary Packet"]
-    Batch -- "Single FFM Call\nrm3d_ingest_chunks" --> Wire["map-core::wire\nSafe Bounds-Checked Decoder"]
-    Wire --> Cache["map-core::cache::WorldCache\nBounded LRU + 4-Neighbour Dirty Set"]
-    Cache --> Slicer["map-core::surface\nTop Surface & Optional Y-Slice"]
-    Slicer --> Mesher["map-mesh::mesher\nLOD 0..4 + Greedy + Border Culling"]
-    Mesher --> MeshCache["Arc-Backed Mesh Cache\nrm3d_build_chunk_mesh"]
+    Events["ClientChunkEvents\nLOAD / UNLOAD"] --> Queue["LoadedChunkExtractor\nMax 4 Chunks / Tick"]
+    Queue -- "RM3B Batch\nrm3d_ingest_chunks" --> Cache["Rust WorldCache\nBounded LRU + mesh_epoch"]
+    Cache --> Mesher["Rust map-mesh\nGreedy + Border Culling + LOD 0..4"]
+    Mesher -- "Pinned Native Ptr\nNativeMeshUploader" --> GL["ChunkVramManager\nGL15C.nglBufferData (Zero-Copy)"]
+    GL --> Screen["WorldMap3dScreen (M)\nGlStateGuard + GLSL 150 + MapCamera"]
 ```
 
 ---
 
-## Key Subsystems
+## Core Engineering Pillars
 
-### 1. Compact `RM3B` Binary Wire Format (`map-core::wire` / `ChunkBatchWriter`)
-- Transfers `0..=1024` chunks in one contiguous little-endian buffer.
-- Air-only sections are omitted completely on the Java side via `LevelChunkSection#hasOnlyAir()`.
-- Non-empty sections use an adaptive palette encoding:
-  - `palette_len == 1` (uniform solid stone/deepslate/water): **0 voxel index bytes** (11 bytes total for 4,096 blocks).
-  - `2 <= palette_len <= 256`: `4,096` `u8` indices.
-  - `257 <= palette_len <= 4,096`: `8,192` `u16` indices.
-- Block light (`0..=15`) uses a 1-byte mode tag: `0` for dark sections (**0 payload bytes**) or `1` for `2,048` packed 4-bit nibble bytes.
+### 1. Event-Driven Tick-Budgeted Chunk Ingestion (`LoadedChunkExtractor`)
+- Hooks `ClientChunkEvents.CHUNK_LOAD` and `ClientChunkEvents.CHUNK_UNLOAD` to maintain a priority set of unsynced loaded chunks without scanning the world from scratch every frame.
+- On `CHUNK_UNLOAD`, pending chunks are dropped immediately (avoiding wasted extraction during fast flight) and removed from the native cache via `rm3d_remove_chunk`.
+- `tick()` drains at most **`MAX_CHUNKS_PER_TICK = 4`** nearest chunks per client tick into a single compact `RM3B` binary batch, preventing FPS spikes on world join or fast travel.
 
-### 2. Surface Slicing & Floating-Island Floor Tracking (`map-core::surface`)
-- `extract_surface(chunk, max_y_inclusive)` scans top-down (skipping invisible sections in O(1)) to find each column's highest visible block (`top_y`), colour, fluid flag, and effective surface block light (`max(emission, light_self, light_above)`).
-- From `top_y`, it walks downward through contiguous visible blocks to record `floor_y`, stopping at the first air cavity so floating islands (e.g. The End) terminate cleanly at their true underside instead of stretching walls to `min_y`.
+### 2. Zero-Copy Native-to-GPU Mesh Upload (`FfmNativeBridge` → `LwjglGlMeshBackend`)
+- `FfmNativeBridge.uploadChunkMesh` pins the `Rm3dMesh*` handle (backed in Rust by zero-copy `Arc<[u8]>`) and passes the raw native pointers (`MemorySegment#address()`) directly to `NativeMeshUploader` before freeing the handle in `finally`.
+- `LwjglGlMeshBackend` invokes `GL15C.nglBufferData(target, byteLen, nativeAddr, GL_STATIC_DRAW)` straight from native memory into GPU VRAM — **zero** intermediate `byte[]` or `ByteBuffer` objects on the Java heap.
 
-### 3. Bounded LRU Cache & 4-Neighbour Dirty Propagation (`map-core::cache`)
-- `WorldCache` bounds memory to `max_chunks` (default `4,096`) using a strictly monotonic logical clock for deterministic LRU eviction.
-- Inserting a new chunk, changing an existing chunk's visible surface, or evicting an old chunk automatically marks the chunk and its **4 cardinal neighbours** (`N, S, W, E`) dirty and drops stale cached LOD meshes so cross-chunk seams stay watertight.
+### 3. Strict VRAM Lifecycle (`ChunkVramManager`)
+- Every cached chunk in `map-core::WorldCache` carries a monotonic `mesh_epoch: u64` bumped whenever its own surface or any of its 4 cardinal neighbours changes.
+- On each rendered frame, `ChunkVramManager` compares its resident VRAM table against `rm3d_copy_resident_chunks`:
+  - **Evicted or unloaded chunks:** VAO, VBO, and EBO are deleted immediately.
+  - **Epoch rebuild or LOD transition:** Re-specifies the existing VAO/VBO/EBO in-place via `reupload` (or deletes them if the chunk became all-void), capped at `24` uploads/frame ordered nearest-to-camera first.
+  - **Dimension change, world disconnect, or shutdown:** `releaseChunkMeshes()` / `close()` frees 100% of chunk and player-marker GL objects.
 
-### 4. Greedy 3D Surface Mesher & LOD (`map-mesh`)
-- **LOD Levels:** `Lod0` (16×16 cells, 1×1 blocks), `Lod1` (8×8), `Lod2` (4×4), `Lod3` (2×2), `Lod4` (1×1 summary quad). Downsampling averages non-void heights and RGBA channels while preserving void holes and peak block light.
-- **Hidden-Face Culling:** Bottom (`-Y`) faces are never emitted. Cardinal vertical faces (`-Z, +Z, -X, +X`) are emitted **only** where `cell.top_y > neighbor.top_y` (partial strip `[neighbor.top_y + 1, cell.top_y + 1]`) or adjacent to a known void column (`[cell.floor_y, cell.top_y + 1]`). Unloaded outer world borders default to `UnloadedBorderPolicy::Cull`.
-- **Greedy Merging:** Coplanar top quads sharing `(top_y, rgba)` merge in 2D (a flat 16×16 plain or ocean chunk produces **4 vertices / 2 triangles**); exposed vertical side strips merge in 1D along each edge.
+### 4. OpenGL State Hygiene & Camera-Relative Precision (`GlStateGuard`, `MapCamera`)
+- `WorldMap3dScreen` flushes `GuiGraphics` batches before entering `GlStateGuard`, which snapshots and restores program, VAO, `GL_ARRAY_BUFFER`, active texture, viewport, scissor box/cap, depth test/mask/func, face culling/mode/front-face, and separate RGB/Alpha blend functions in `try-with-resources`.
+- `MapCamera` keeps the camera target in `double` precision and builds matrices in **camera-centered space** (`eye = (0, 0, 0)`), computing each chunk's `(chunkMin - eyeWorld)` offset in `double` before casting to `float` so rendering stays sub-millimetre accurate even at `±30,000,000`.

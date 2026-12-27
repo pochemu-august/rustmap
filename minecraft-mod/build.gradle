@@ -126,6 +126,7 @@ test {
 	useJUnitPlatform()
 	dependsOn cargoBuild
 	systemProperty 'rustmap3d.test.nativeLib', nativeLibFile.asFile.absolutePath
+	systemProperty 'joml.nounsafe', 'true'
 	jvmArgs '--enable-native-access=ALL-UNNAMED'
 	testLogging {
 		events 'passed', 'skipped', 'failed'

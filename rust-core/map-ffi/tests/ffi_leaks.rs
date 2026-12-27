@@ -18,10 +18,12 @@ use map_core::{
     encode_chunk_batch,
 };
 use rustmap3d_native::{
-    Rm3dCacheStats, Rm3dPlayerInfo, rm3d_build_chunk_mesh, rm3d_bytes_free, rm3d_bytes_len,
-    rm3d_bytes_ptr, rm3d_cache_clear, rm3d_cache_stats, rm3d_context_describe, rm3d_context_free,
-    rm3d_context_new, rm3d_context_new_with_capacity, rm3d_dimension_from_key, rm3d_ingest_chunks,
-    rm3d_mesh_free, rm3d_mesh_index_bytes_len, rm3d_mesh_vertex_bytes_len, rm3d_player_update,
+    Rm3dCacheStats, Rm3dChunkMeta, Rm3dPlayerInfo, rm3d_build_chunk_mesh, rm3d_build_player_marker,
+    rm3d_bytes_free, rm3d_bytes_len, rm3d_bytes_ptr, rm3d_cache_clear, rm3d_cache_stats,
+    rm3d_context_describe, rm3d_context_free, rm3d_context_new, rm3d_context_new_with_capacity,
+    rm3d_copy_resident_chunks, rm3d_dimension_from_key, rm3d_ingest_chunks, rm3d_mesh_free,
+    rm3d_mesh_index_bytes_len, rm3d_mesh_vertex_bytes_len, rm3d_player_update, rm3d_remove_chunk,
+    rm3d_resident_chunk_count,
 };
 
 #[cfg(not(miri))]
@@ -209,6 +211,26 @@ fn chunk_ingest_meshing_eviction_and_outliving_handle_are_leak_free() {
         assert_eq!(stats_rc, 0);
         assert_eq!(stats.cached_chunks, 3);
         assert_eq!(stats.chunk_evictions, 3);
+
+        // Exercise resident listing, chunk removal, and player marker mesh inside leak check:
+        // SAFETY: live ctx.
+        let res_count = unsafe { rm3d_resident_chunk_count(ctx, 0) };
+        assert_eq!(res_count, 3);
+        let mut metas = [Rm3dChunkMeta::default(); 4];
+        let mut written = 0u32;
+        // SAFETY: live ctx and writable metas buffer.
+        let copy_rc =
+            unsafe { rm3d_copy_resident_chunks(ctx, 0, metas.as_mut_ptr(), 4, &raw mut written) };
+        assert_eq!(copy_rc, 0);
+        assert_eq!(written, 3);
+        // SAFETY: live ctx.
+        let rem_rc = unsafe { rm3d_remove_chunk(ctx, 0, metas[0].chunk_x, metas[0].chunk_z) };
+        assert_eq!(rem_rc, 0);
+
+        let marker = rm3d_build_player_marker();
+        assert!(!marker.is_null());
+        // SAFETY: release marker handle once.
+        unsafe { rm3d_mesh_free(marker) };
 
         // SAFETY: live ctx.
         let clear_rc = unsafe { rm3d_cache_clear(ctx) };

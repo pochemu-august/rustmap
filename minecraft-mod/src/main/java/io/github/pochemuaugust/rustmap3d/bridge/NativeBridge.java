@@ -1,5 +1,6 @@
 package io.github.pochemuaugust.rustmap3d.bridge;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -12,7 +13,7 @@ import java.util.Optional;
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm3d_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 2;
+    int EXPECTED_ABI_VERSION = 3;
 
     /** Returned by {@link #dimensionFromKey(String)} for an unrecognised registry key. */
     int DIMENSION_UNKNOWN = -1;
@@ -44,9 +45,41 @@ public interface NativeBridge extends AutoCloseable {
     int ingestChunks(byte[] batchPacket);
 
     /**
-     * Builds (or retrieves from the native mesh cache) the 3D surface mesh for
-     * {@code (dimensionId, chunkX, chunkZ)} at {@code lod} ({@code 0..4}), or returns
-     * {@link Optional#empty()} if that chunk has not been ingested.
+     * Removes a single chunk from the native cache if present and invalidates its cardinal
+     * neighbours' cached meshes.
+     */
+    void removeChunk(int dimensionId, int chunkX, int chunkZ);
+
+    /**
+     * Lists all chunks currently resident in the native cache for {@code dimensionId} together
+     * with their monotonic {@code meshEpoch}.
+     */
+    List<ResidentChunkMeta> listResidentChunks(int dimensionId);
+
+    /**
+     * Zero-copy GPU upload path: builds (or hits cached) 3D surface mesh for
+     * {@code (dimensionId, chunkX, chunkZ)} at {@code lod} ({@code 0..4}), passes raw native buffer
+     * addresses directly to {@code uploader}, and releases the native mesh handle immediately.
+     *
+     * @return {@code true} if the chunk exists in cache and {@code uploader} was invoked,
+     *         {@code false} if the chunk is not cached
+     */
+    boolean uploadChunkMesh(
+            int dimensionId,
+            int chunkX,
+            int chunkZ,
+            int lod,
+            NativeMeshUploader uploader
+    );
+
+    /**
+     * Zero-copy GPU upload path for the static 3D directional player marker mesh.
+     */
+    void uploadPlayerMarkerMesh(NativeMeshUploader uploader);
+
+    /**
+     * Builds (or retrieves from the native mesh cache) the 3D surface mesh copied into Java arrays
+     * (convenience method for diagnostics and unit tests).
      */
     Optional<MeshPayload> buildChunkMesh(int dimensionId, int chunkX, int chunkZ, int lod);
 

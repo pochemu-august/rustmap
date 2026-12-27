@@ -7,12 +7,12 @@
 //! * **Ownership:** every object returned to Java has exactly one paired release function:
 //!   - [`rm3d_context_new`] / [`rm3d_context_new_with_capacity`] ↔ [`rm3d_context_free`]
 //!   - [`rm3d_context_describe`] ↔ [`rm3d_bytes_free`]
-//!   - [`rm3d_build_chunk_mesh`] ↔ [`rm3d_mesh_free`]
+//!   - [`rm3d_build_chunk_mesh`] / [`rm3d_build_player_marker`] ↔ [`rm3d_mesh_free`]
 //!
 //!   Passing null to any release function is a no-op. [`rm3d_live_objects`] reports the number
 //!   of handles not yet released, so leak tests can run on both sides of the boundary.
-//! * Memory passed *in* by Java (strings, chunk batch buffers, out-structs) is only borrowed
-//!   for the duration of the call and never retained.
+//! * Memory passed *in* by Java (strings, chunk batch buffers, out-structs, chunk-meta arrays)
+//!   is only borrowed for the duration of the call and never retained.
 //! * An [`Rm3dContext`] is not thread-safe: the caller must serialise calls per context.
 //!
 //! See `docs/en/ffi-abi.md` for the full ABI description.
@@ -28,10 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use map_core::{
     ChunkPos, Dimension, PlayerState, PlayerSummary, WireError, WorldCache, decode_chunk_batch,
 };
-use map_mesh::{LodLevel, MeshBuffer, MeshOptions, build_surface_mesh};
+use map_mesh::{LodLevel, MeshBuffer, MeshOptions, build_player_marker, build_surface_mesh};
 
 /// Version of this ABI. Bumped on every incompatible change; checked by Java at load time.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// Default maximum number of chunks kept in a context's [`WorldCache`].
 pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 4096;
@@ -153,12 +153,40 @@ pub struct Rm3dCacheStats {
 const _: () = assert!(size_of::<Rm3dCacheStats>() == 56);
 const _: () = assert!(align_of::<Rm3dCacheStats>() == 8);
 
+/// Per-chunk residency and mesh-invalidation metadata written by [`rm3d_copy_resident_chunks`].
+/// 16 bytes, 8-byte aligned, zero padding.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rm3dChunkMeta {
+    /// Monotonic epoch bumped whenever this chunk's surface or any cardinal neighbour changes.
+    pub mesh_epoch: u64,
+    /// Chunk X coordinate.
+    pub chunk_x: i32,
+    /// Chunk Z coordinate.
+    pub chunk_z: i32,
+}
+
+const _: () = assert!(size_of::<Rm3dChunkMeta>() == 16);
+const _: () = assert!(align_of::<Rm3dChunkMeta>() == 8);
+
 #[derive(Debug, Clone)]
 struct SharedMeshData {
     vertex_bytes: Arc<[u8]>,
     vertex_count: u32,
     index_bytes: Arc<[u8]>,
     index_count: u32,
+}
+
+impl SharedMeshData {
+    fn from_buffer(buf: &MeshBuffer) -> Self {
+        let index_count = u32::try_from(buf.index_count()).unwrap_or(0);
+        Self {
+            vertex_bytes: Arc::from(buf.vertex_bytes()),
+            vertex_count: buf.vertex_count(),
+            index_bytes: Arc::from(buf.index_bytes()),
+            index_count,
+        }
+    }
 }
 
 type MeshCacheKey = (Dimension, ChunkPos, LodLevel);
@@ -413,6 +441,107 @@ pub unsafe extern "C" fn rm3d_ingest_chunks(
     status as i32
 }
 
+/// Removes a single chunk `(dimension, chunk_x, chunk_z)` from the cache if present and
+/// invalidates its cardinal neighbours' cached meshes.
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context accessed exclusively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_remove_chunk(
+    ctx: *mut Rm3dContext,
+    dimension: i32,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> i32 {
+    let status = guard(Rm3dStatus::Panic, || {
+        // SAFETY: per the contract `ctx` is null or a live, exclusively accessed context.
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return Rm3dStatus::NullPointer;
+        };
+        let Some(dimension) = Dimension::from_id(dimension) else {
+            return Rm3dStatus::UnknownDimension;
+        };
+        let invalidated = ctx
+            .world_cache
+            .remove(dimension, ChunkPos::new(chunk_x, chunk_z));
+        for (dim, pos) in invalidated {
+            ctx.drop_meshes_for(dim, pos);
+        }
+        Rm3dStatus::Ok
+    });
+    status as i32
+}
+
+/// Returns the number of cached chunks in `dimension` (`0` if `ctx` is null or `dimension` is
+/// invalid).
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context not mutated concurrently.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_resident_chunk_count(ctx: *const Rm3dContext, dimension: i32) -> u32 {
+    guard(0, || {
+        // SAFETY: per the contract `ctx` is null or a live context.
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return 0;
+        };
+        let Some(dimension) = Dimension::from_id(dimension) else {
+            return 0;
+        };
+        u32::try_from(ctx.world_cache.resident_count(dimension)).unwrap_or(u32::MAX)
+    })
+}
+
+/// Copies up to `cap` [`Rm3dChunkMeta`] entries for `dimension` into `out_buf` and writes the
+/// number of copied items to `out_written`.
+///
+/// When `cap == 0`, `out_buf` may be null and `0` is written to `out_written`.
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context not mutated concurrently.
+/// `out_buf` must be valid for `cap` unaligned [`Rm3dChunkMeta`] writes whenever `cap > 0`.
+/// `out_written` must be null or valid for an unaligned `u32` write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm3d_copy_resident_chunks(
+    ctx: *const Rm3dContext,
+    dimension: i32,
+    out_buf: *mut Rm3dChunkMeta,
+    cap: u32,
+    out_written: *mut u32,
+) -> i32 {
+    let status = guard(Rm3dStatus::Panic, || {
+        // SAFETY: per the contract `ctx` is null or a live context.
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return Rm3dStatus::NullPointer;
+        };
+        if out_written.is_null() || (cap > 0 && out_buf.is_null()) {
+            return Rm3dStatus::NullPointer;
+        }
+        let Some(dimension) = Dimension::from_id(dimension) else {
+            return Rm3dStatus::UnknownDimension;
+        };
+
+        let list = ctx.world_cache.resident_chunks(dimension);
+        let limit = usize::try_from(cap).unwrap_or(0).min(list.len());
+        for (idx, item) in list.iter().take(limit).enumerate() {
+            let meta = Rm3dChunkMeta {
+                mesh_epoch: item.mesh_epoch,
+                chunk_x: item.pos.x,
+                chunk_z: item.pos.z,
+            };
+            // SAFETY: `idx < limit <= cap` and `out_buf` is valid for `cap` unaligned writes.
+            unsafe { out_buf.add(idx).write_unaligned(meta) };
+        }
+        let written = u32::try_from(limit).unwrap_or(u32::MAX);
+        // SAFETY: `out_written` was checked non-null above.
+        unsafe { out_written.write_unaligned(written) };
+        Rm3dStatus::Ok
+    });
+    status as i32
+}
+
 /// Builds (or retrieves from cache) the 3D surface mesh of `(dimension, chunk_x, chunk_z)` at
 /// `lod` (`0..=4`), returning an owned handle or null if the chunk is absent or arguments are
 /// invalid. Release with [`rm3d_mesh_free`].
@@ -474,15 +603,22 @@ pub unsafe extern "C" fn rm3d_build_chunk_mesh(
             }
         }
 
-        let index_count = u32::try_from(ctx.scratch_mesh.index_count()).unwrap_or(0);
-        let shared = SharedMeshData {
-            vertex_bytes: Arc::from(ctx.scratch_mesh.vertex_bytes()),
-            vertex_count: ctx.scratch_mesh.vertex_count(),
-            index_bytes: Arc::from(ctx.scratch_mesh.index_bytes()),
-            index_count,
-        };
+        let shared = SharedMeshData::from_buffer(&ctx.scratch_mesh);
         ctx.mesh_cache.insert(mkey, shared.clone());
         into_mesh_handle(shared)
+    })
+}
+
+/// Builds the static 3D directional player marker mesh (pointing toward `+Z`, `yaw = 0`).
+/// Release with [`rm3d_mesh_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rm3d_build_player_marker() -> *mut Rm3dMesh {
+    guard(ptr::null_mut(), || {
+        let mut buf = MeshBuffer::new();
+        if build_player_marker(&mut buf).is_err() {
+            return ptr::null_mut();
+        }
+        into_mesh_handle(SharedMeshData::from_buffer(&buf))
     })
 }
 
@@ -616,7 +752,8 @@ pub unsafe extern "C" fn rm3d_mesh_index_count(mesh: *const Rm3dMesh) -> u32 {
 ///
 /// # Safety
 ///
-/// `mesh` must be null or a handle returned by [`rm3d_build_chunk_mesh`] not yet freed.
+/// `mesh` must be null or a handle returned by [`rm3d_build_chunk_mesh`] /
+/// [`rm3d_build_player_marker`] not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm3d_mesh_free(mesh: *mut Rm3dMesh) {
     if mesh.is_null() {
@@ -762,8 +899,8 @@ mod tests {
 
     #[test]
     fn abi_version_and_constants_are_pinned() {
-        assert_eq!(ABI_VERSION, 2);
-        assert_eq!(rm3d_abi_version(), 2);
+        assert_eq!(ABI_VERSION, 3);
+        assert_eq!(rm3d_abi_version(), 3);
         assert_eq!(DEFAULT_MAX_CACHED_CHUNKS, 4096);
         assert_eq!(DIMENSION_UNKNOWN, -1);
         assert_eq!(DIMENSION_INVALID_INPUT, -2);
@@ -783,6 +920,110 @@ mod tests {
         // SAFETY: null is explicitly allowed.
         unsafe { rm3d_context_free(ptr::null_mut()) };
         assert_eq!(rm3d_live_objects(), before);
+    }
+
+    #[test]
+    fn player_marker_mesh_handle_is_valid_and_freeable() {
+        let _g = lock();
+        let before = rm3d_live_objects();
+        let marker = rm3d_build_player_marker();
+        assert!(!marker.is_null());
+        assert_eq!(rm3d_live_objects(), before + 1);
+        // SAFETY: live marker mesh handle.
+        unsafe {
+            assert_eq!(rm3d_mesh_vertex_count(marker), 24);
+            assert_eq!(rm3d_mesh_vertex_bytes_len(marker), 24 * VERTEX_STRIDE);
+            assert_eq!(rm3d_mesh_index_count(marker), 24);
+            assert_eq!(rm3d_mesh_index_bytes_len(marker), 96);
+            rm3d_mesh_free(marker);
+        }
+        assert_eq!(rm3d_live_objects(), before);
+    }
+
+    #[test]
+    fn resident_chunks_and_remove_chunk_work_across_ffi() {
+        let _g = lock();
+        let ctx = rm3d_context_new();
+        let batch = encode_chunk_batch(&[
+            uniform_chunk(0, 0, 4, pack_rgba(10, 20, 30, 255)),
+            uniform_chunk(1, 0, 4, pack_rgba(40, 50, 60, 255)),
+        ]);
+        // SAFETY: live ctx and valid slice.
+        let rc = unsafe { rm3d_ingest_chunks(ctx, batch.as_ptr(), batch.len(), ptr::null_mut()) };
+        assert_eq!(rc, 0);
+
+        // SAFETY: live ctx.
+        assert_eq!(unsafe { rm3d_resident_chunk_count(ctx, 0) }, 2);
+        // SAFETY: live ctx, empty dimension.
+        assert_eq!(unsafe { rm3d_resident_chunk_count(ctx, 1) }, 0);
+        // SAFETY: null / unknown dimension return 0.
+        assert_eq!(unsafe { rm3d_resident_chunk_count(ptr::null(), 0) }, 0);
+        // SAFETY: live ctx, invalid dimension.
+        assert_eq!(unsafe { rm3d_resident_chunk_count(ctx, 99) }, 0);
+
+        let mut metas = [Rm3dChunkMeta::default(); 4];
+        let mut written = 0u32;
+        // SAFETY: live ctx, writable metas buffer of capacity 4.
+        let copy_rc =
+            unsafe { rm3d_copy_resident_chunks(ctx, 0, metas.as_mut_ptr(), 4, &raw mut written) };
+        assert_eq!(copy_rc, 0);
+        assert_eq!(written, 2);
+        assert_eq!(metas[0].chunk_x, 0);
+        assert_eq!(metas[1].chunk_x, 1);
+        let epoch_before = metas[0].mesh_epoch;
+        assert!(epoch_before >= 1);
+
+        // Zero-capacity call with null buffer is legal.
+        // SAFETY: cap == 0 permits null out_buf.
+        let zero_rc =
+            unsafe { rm3d_copy_resident_chunks(ctx, 0, ptr::null_mut(), 0, &raw mut written) };
+        assert_eq!(zero_rc, 0);
+        assert_eq!(written, 0);
+
+        // Error checks on copy_resident_chunks and remove_chunk.
+        // SAFETY: testing null and invalid dimension error returns.
+        unsafe {
+            assert_eq!(
+                rm3d_copy_resident_chunks(ptr::null(), 0, ptr::null_mut(), 0, &raw mut written),
+                Rm3dStatus::NullPointer as i32
+            );
+            assert_eq!(
+                rm3d_copy_resident_chunks(ctx, 0, ptr::null_mut(), 2, &raw mut written),
+                Rm3dStatus::NullPointer as i32
+            );
+            assert_eq!(
+                rm3d_copy_resident_chunks(ctx, 0, metas.as_mut_ptr(), 2, ptr::null_mut()),
+                Rm3dStatus::NullPointer as i32
+            );
+            assert_eq!(
+                rm3d_copy_resident_chunks(ctx, 99, metas.as_mut_ptr(), 2, &raw mut written),
+                Rm3dStatus::UnknownDimension as i32
+            );
+            assert_eq!(
+                rm3d_remove_chunk(ptr::null_mut(), 0, 0, 0),
+                Rm3dStatus::NullPointer as i32
+            );
+            assert_eq!(
+                rm3d_remove_chunk(ctx, 99, 0, 0),
+                Rm3dStatus::UnknownDimension as i32
+            );
+        }
+
+        // Removing (1, 0) drops resident count to 1 and bumps (0, 0)'s mesh_epoch!
+        // SAFETY: live ctx.
+        let rem_rc = unsafe { rm3d_remove_chunk(ctx, 0, 1, 0) };
+        assert_eq!(rem_rc, 0);
+        // SAFETY: live ctx.
+        assert_eq!(unsafe { rm3d_resident_chunk_count(ctx, 0) }, 1);
+        // SAFETY: live ctx and writable buffer.
+        let copy_rc2 =
+            unsafe { rm3d_copy_resident_chunks(ctx, 0, metas.as_mut_ptr(), 4, &raw mut written) };
+        assert_eq!(copy_rc2, 0);
+        assert_eq!(written, 1);
+        assert!(metas[0].mesh_epoch > epoch_before);
+
+        // SAFETY: release ctx.
+        unsafe { rm3d_context_free(ctx) };
     }
 
     #[test]
@@ -942,7 +1183,6 @@ mod tests {
         assert_eq!(rm3d_live_objects(), before + 1);
 
         let green = pack_rgba(50, 180, 60, 255);
-        // Chunk (0, 0) at section 4 (top_y = 79).
         let batch1 = encode_chunk_batch(&[uniform_chunk(0, 0, 4, green)]);
         let mut ingested = 0u32;
         // SAFETY: live ctx, valid batch slice and out_ingested pointer.
@@ -951,7 +1191,6 @@ mod tests {
         assert_eq!(rc, Rm3dStatus::Ok as i32);
         assert_eq!(ingested, 1);
 
-        // First mesh build at LOD 0 is a mesh cache miss -> 1 greedy top quad (4 verts, 6 indices).
         // SAFETY: live ctx.
         let m1 = unsafe { rm3d_build_chunk_mesh(ctx, 0, 0, 0, 0) };
         assert!(!m1.is_null());
@@ -966,7 +1205,6 @@ mod tests {
             assert!(!rm3d_mesh_index_ptr(m1).is_null());
         }
 
-        // Second request for the same (dim, pos, lod) hits the mesh cache!
         // SAFETY: live ctx.
         let m2 = unsafe { rm3d_build_chunk_mesh(ctx, 0, 0, 0, 0) };
         assert!(!m2.is_null());
@@ -981,14 +1219,11 @@ mod tests {
         assert_eq!(cache_snapshot.mesh_hits, 1);
         assert_eq!(cache_snapshot.chunk_hits, 2);
 
-        // Ingest lower East neighbor (1, 0) at section 3 (top_y = 63 < 79):
-        // invalidates (0, 0)'s cached mesh so rebuilding (0, 0) now adds the East cliff quad (8 verts)!
         let batch2 = encode_chunk_batch(&[uniform_chunk(1, 0, 3, green)]);
         // SAFETY: live ctx, valid slice, null out_ingested is allowed.
         let rc2 =
             unsafe { rm3d_ingest_chunks(ctx, batch2.as_ptr(), batch2.len(), ptr::null_mut()) };
         assert_eq!(rc2, 0);
-        // Note `m1` and `m2` are STILL valid while held, thanks to `Arc<[u8]>`!
         // SAFETY: live ctx.
         let m3 = unsafe { rm3d_build_chunk_mesh(ctx, 0, 0, 0, 0) };
         assert!(!m3.is_null());
@@ -1001,17 +1236,14 @@ mod tests {
             rm3d_mesh_free(m3);
         }
 
-        // Capacity is 2 (`(1, 0)` is LRU since `(0, 0)` was just meshed): inserting `(0, 1)` evicts `(1, 0)`.
         let batch3 = encode_chunk_batch(&[uniform_chunk(0, 1, 4, green)]);
         // SAFETY: live ctx and slice.
         let rc3 =
             unsafe { rm3d_ingest_chunks(ctx, batch3.as_ptr(), batch3.len(), ptr::null_mut()) };
         assert_eq!(rc3, 0);
-        // Evicted chunk `(1, 0)` returns null when requested.
         // SAFETY: live ctx.
         let evicted_mesh = unsafe { rm3d_build_chunk_mesh(ctx, 0, 1, 0, 0) };
         assert!(evicted_mesh.is_null());
-        // Invalid dimension / LOD also return null.
         // SAFETY: live ctx.
         let bad_dim_mesh = unsafe { rm3d_build_chunk_mesh(ctx, 9, 0, 0, 0) };
         assert!(bad_dim_mesh.is_null());
@@ -1019,7 +1251,6 @@ mod tests {
         let bad_lod_mesh = unsafe { rm3d_build_chunk_mesh(ctx, 0, 0, 0, 9) };
         assert!(bad_lod_mesh.is_null());
 
-        // Clear resets everything to 0.
         // SAFETY: live ctx.
         let clear_rc = unsafe { rm3d_cache_clear(ctx) };
         assert_eq!(clear_rc, 0);

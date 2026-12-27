@@ -1,6 +1,8 @@
 {
 	"category.rustmap3d.main": "RustMap3D",
 	"key.rustmap3d.open_map": "Open 3D World Map",
+	"screen.rustmap3d.title": "RustMap3D World Map",
+	"screen.rustmap3d.controls": "LMB: Orbit | RMB / WASD: Pan | Scroll / Q / E: Zoom | Space: Center | R: Reset View | M / Esc: Close",
 	"message.rustmap3d.java22_required": "[RustMap3D] Java 22+ is required for the FFM native bridge (running on Java %s). Map is disabled.",
 	"message.rustmap3d.native_unavailable": "[RustMap3D] Native core unavailable: %s",
 	"message.rustmap3d.sync_status": "[RustMap3D] %s"
