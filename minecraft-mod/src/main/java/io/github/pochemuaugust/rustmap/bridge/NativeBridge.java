@@ -1,6 +1,7 @@
 package io.github.pochemuaugust.rustmap.bridge;
 
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -8,7 +9,7 @@ import java.util.Optional;
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 6;
+    int EXPECTED_ABI_VERSION = 7;
 
     /** Returned by {@link #dimensionFromKey(String)} for an unrecognised registry key. */
     int DIMENSION_UNKNOWN = -1;
@@ -41,6 +42,19 @@ public interface NativeBridge extends AutoCloseable {
      * {@code (dimensionId, blockX, blockZ)}, or {@link Optional#empty()} if no seed is set.
      */
     Optional<String> sampleBiomeName(int dimensionId, int blockX, int blockZ);
+
+    /**
+     * Finds vanilla structure placements (villages, outposts, temples, monuments, mansions,
+     * ancient cities, fortresses, bastions, end cities) inside the given world block rectangle.
+     */
+    List<StructurePin> findStructures(
+            int dimensionId,
+            int minBlockX,
+            int maxBlockX,
+            int minBlockZ,
+            int maxBlockZ,
+            int maxResults
+    );
 
     /**
      * Renders the infinite tiled 2D map ({@code ±30,000,000}) directly into {@code outRgba}

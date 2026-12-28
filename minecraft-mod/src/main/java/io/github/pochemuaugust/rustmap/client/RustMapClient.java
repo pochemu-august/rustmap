@@ -42,6 +42,8 @@ public final class RustMapClient implements ClientModInitializer {
     private String disabledReason;
 
     private boolean showRealChunks = true;
+    private boolean showStructures = true;
+    private boolean showDetails = false;
     private OptionalLong activeSeed = OptionalLong.empty();
     private boolean seedSyncedForCurrentWorld;
 
@@ -152,8 +154,12 @@ public final class RustMapClient implements ClientModInitializer {
                 this.chunkExtractor,
                 this.openMapKey,
                 this.showRealChunks,
+                this.showStructures,
+                this.showDetails,
                 this.activeSeed,
                 v -> this.showRealChunks = v,
+                v -> this.showStructures = v,
+                v -> this.showDetails = v,
                 s -> this.activeSeed = s
         ));
     }

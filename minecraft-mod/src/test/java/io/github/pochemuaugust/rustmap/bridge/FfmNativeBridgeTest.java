@@ -55,6 +55,9 @@ class FfmNativeBridgeTest {
             assertTrue(bridge.sampleBiomeName(1, -1024, 2048).isPresent());
             assertEquals(Optional.of("the_end"), bridge.sampleBiomeName(2, 0, 0));
 
+            List<StructurePin> structs = bridge.findStructures(0, -2048, 2048, -2048, 2048, 128);
+            assertFalse(structs.isEmpty());
+
             // Ingest a bright red real chunk at (0, 0).
             VoxelMaterial brightRed = VoxelMaterial.solid(VoxelMaterial.packRgba(255, 0, 0, 255), 0);
             ChunkBatchWriter writer = new ChunkBatchWriter();

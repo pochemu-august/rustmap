@@ -1,11 +1,17 @@
 {
-  "key.category.rustmap.main": "RustMap Atlas",
-  "key.rustmap.open_map": "Открыть 2D-атлас мира",
-  "screen.rustmap.title": "RustMap — 2D-атлас по сиду",
+  "key.category.rustmap.main": "RustMap",
+  "key.rustmap.open_map": "Открыть карту мира",
+  "screen.rustmap.title": "RustMap",
   "screen.rustmap.real_on": "Чанки: ВКЛ",
   "screen.rustmap.real_off": "Чанки: ВЫКЛ",
+  "screen.rustmap.structures_on": "Структуры: ВКЛ",
+  "screen.rustmap.structures_off": "Структуры: ВЫКЛ",
+  "screen.rustmap.info_on": "Инфо: ВКЛ",
+  "screen.rustmap.info_off": "Инфо: ВЫКЛ",
   "screen.rustmap.seed_hint": "Сид мира...",
   "screen.rustmap.apply_seed": "ОК",
-  "screen.rustmap.controls": "Мышь / WASD: Панорама (±30M) | Колесо / Q / E: Зум | C: Реальные чанки | R: Сброс | M / Esc: Закрыть",
+  "screen.rustmap.ctx_teleport": "Телепорт сюда",
+  "screen.rustmap.ctx_copy": "Копировать X, Z",
+  "screen.rustmap.ctx_center": "Центрировать",
   "message.rustmap.native_unavailable": "[RustMap] Нативное ядро недоступно: %s"
 }

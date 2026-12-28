@@ -20,12 +20,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use map_core::{ChunkPos, Dimension, PlayerState, PlayerSummary, WorldCache, decode_chunk_batch};
 use map_gen::{
     DEFAULT_MAX_CACHED_TILES, TILE_SIZE, TileCache, TileKey, WorldBiomeGenerator, biome_name,
-    sample_tiles_with_fallback, select_zoom_level,
+    find_structures_in_bounds, sample_tiles_with_fallback, select_zoom_level,
 };
 use rayon::prelude::*;
 
 /// Current C-ABI contract version.
-pub const RM_ABI_VERSION: u32 = 6;
+pub const RM_ABI_VERSION: u32 = 7;
 
 /// Default maximum explored real chunks retained in native RAM.
 pub const DEFAULT_WORLD_CACHE_CHUNKS: usize = 8192;
@@ -116,6 +116,18 @@ impl RmPlayerInfo {
             pitch: summary.pitch,
         }
     }
+}
+
+/// Plain-old-data located structure pin (`12` bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RmStructurePin {
+    /// World block X (`chunk_x * 16 + 8`).
+    pub block_x: i32,
+    /// World block Z (`chunk_z * 16 + 8`).
+    pub block_z: i32,
+    /// Structure kind id (`0..=10`).
+    pub kind: u32,
 }
 
 /// Snapshot of explored-chunk and 2D-tile cache statistics (`48` bytes, 8-byte aligned).
@@ -343,6 +355,66 @@ pub unsafe extern "C" fn rm_sample_biome_name(
         let sample = biome_gen.sample_block(dimension, block_x, block_z);
         alloc_bytes(biome_name(sample.biome_id).to_owned())
     })
+}
+
+/// Finds vanilla structure placements inside `[min_x..=max_x, min_z..=max_z]` and copies up to
+/// `capacity` pins into `out_pins`, writing the count to `out_written`.
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context not mutated concurrently.
+/// `out_pins` must be valid for writing `capacity` elements when `capacity > 0`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rm_find_structures(
+    ctx: *const RmContext,
+    dimension: i32,
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+    out_pins: *mut RmStructurePin,
+    capacity: u32,
+    out_written: *mut u32,
+) -> i32 {
+    let status = guard(RmStatus::Panic, || {
+        // SAFETY: shared context pointer per contract.
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return RmStatus::NullPointer;
+        };
+        let Some(dimension) = Dimension::from_id(dimension) else {
+            return RmStatus::UnknownDimension;
+        };
+        let cap = usize::try_from(capacity).unwrap_or(0);
+        if cap > 0 && out_pins.is_null() {
+            return RmStatus::NullPointer;
+        }
+        let Some(biome_gen) = ctx.biome_gen.as_ref() else {
+            if !out_written.is_null() {
+                // SAFETY: non-null writable pointer.
+                unsafe { out_written.write_unaligned(0) };
+            }
+            return RmStatus::Ok;
+        };
+
+        let pins = find_structures_in_bounds(biome_gen, dimension, min_x, max_x, min_z, max_z, cap);
+        let written = u32::try_from(pins.len()).unwrap_or(u32::MAX);
+        for (i, pin) in pins.iter().enumerate() {
+            let raw = RmStructurePin {
+                block_x: pin.block_x,
+                block_z: pin.block_z,
+                kind: u32::from(pin.kind as u8),
+            };
+            // SAFETY: `out_pins` has room for `cap >= pins.len()` elements.
+            unsafe { out_pins.add(i).write_unaligned(raw) };
+        }
+        if !out_written.is_null() {
+            // SAFETY: non-null writable pointer.
+            unsafe { out_written.write_unaligned(written) };
+        }
+        RmStatus::Ok
+    });
+    status as i32
 }
 
 /// Non-blocking 2D atlas render across `[-30_000_000, +30_000_000]`.
@@ -746,11 +818,13 @@ mod tests {
 
     #[test]
     fn abi_version_and_struct_layouts_are_pinned() {
-        assert_eq!(rm_abi_version(), 6);
+        assert_eq!(rm_abi_version(), 7);
         assert_eq!(size_of::<RmPlayerInfo>(), 56);
         assert_eq!(align_of::<RmPlayerInfo>(), 4);
         assert_eq!(size_of::<RmCacheStats>(), 48);
         assert_eq!(align_of::<RmCacheStats>(), 8);
+        assert_eq!(size_of::<RmStructurePin>(), 12);
+        assert_eq!(align_of::<RmStructurePin>(), 4);
     }
 
     #[test]

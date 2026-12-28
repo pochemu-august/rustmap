@@ -17,8 +17,8 @@ use crate::climate::{BiomeSample, WorldBiomeGenerator};
 pub const TILE_SIZE: usize = 128;
 /// Maximum supported zoom level (`step = 1 << zoom_level` blocks/pixel, up to 64 b/px = 8192 bl/tile).
 pub const MAX_ZOOM_LEVEL: u8 = 6;
-/// Default maximum cached tiles in RAM (`512 * 64 KiB = 32 MiB`).
-pub const DEFAULT_MAX_CACHED_TILES: usize = 512;
+/// Default maximum cached tiles in RAM (`1024 * 64 KiB = 64 MiB`).
+pub const DEFAULT_MAX_CACHED_TILES: usize = 1024;
 
 /// Unique key for a tile in the infinite 2D biome atlas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,49 +58,30 @@ pub fn generate_tile(biome_gen: &WorldBiomeGenerator, key: TileKey) -> MapTile {
     let mut reliefs = vec![0.0_f32; TILE_SIZE * TILE_SIZE];
 
     // Minecraft biomes are quantized to 4x4 block quarts.
-    // On zoom 0 (step=1) each quart covers 4x4 pixels (16x speedup).
-    // On zoom 1 (step=2) each quart covers 2x2 pixels (4x speedup).
-    if zoom <= 1 {
-        let px_per_quart = if zoom == 0 { 4usize } else { 2usize };
-        let q_count = TILE_SIZE / px_per_quart;
-        for qy in 0..q_count {
-            let wz = (base_z + ((qy * px_per_quart) as i64) * step).clamp(-30_000_000, 30_000_000)
+    // On zoom 0 (step=1): 32x32 samples -> 4x4 pixels each (16x speedup).
+    // On zoom 1..=6: 64x64 samples -> 2x2 pixels each (4x speedup, crisp and ultra-fast!).
+    let px_per_sample = if zoom == 0 { 4usize } else { 2usize };
+    let sample_count = TILE_SIZE / px_per_sample;
+    for sy in 0..sample_count {
+        let wz =
+            (base_z + ((sy * px_per_sample) as i64) * step).clamp(-30_000_000, 30_000_000) as i32;
+        for sx in 0..sample_count {
+            let wx = (base_x + ((sx * px_per_sample) as i64) * step).clamp(-30_000_000, 30_000_000)
                 as i32;
-            for qx in 0..q_count {
-                let wx = (base_x + ((qx * px_per_quart) as i64) * step)
-                    .clamp(-30_000_000, 30_000_000) as i32;
-                let sample = biome_gen.sample_block(key.dimension, wx, wz);
-                fill_quart_block(
-                    &mut biomes,
-                    &mut reliefs,
-                    qx * px_per_quart,
-                    qy * px_per_quart,
-                    px_per_quart,
-                    sample,
-                );
-            }
-        }
-    } else {
-        for py in 0..TILE_SIZE {
-            let wz = (base_z + (py as i64) * step).clamp(-30_000_000, 30_000_000) as i32;
-            let row_off = py * TILE_SIZE;
-            for px in 0..TILE_SIZE {
-                let wx = (base_x + (px as i64) * step).clamp(-30_000_000, 30_000_000) as i32;
-                let sample = biome_gen.sample_block(key.dimension, wx, wz);
-                biomes[row_off + px] = sample.biome_id;
-                reliefs[row_off + px] = sample.relief;
-            }
+            let sample = biome_gen.sample_block(key.dimension, wx, wz);
+            fill_quart_block(
+                &mut biomes,
+                &mut reliefs,
+                sx * px_per_sample,
+                sy * px_per_sample,
+                px_per_sample,
+                sample,
+            );
         }
     }
 
     let mut rgba = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
-    let grad_step = if zoom == 0 {
-        4usize
-    } else if zoom == 1 {
-        2usize
-    } else {
-        1usize
-    };
+    let grad_step = px_per_sample;
 
     for py in 0..TILE_SIZE {
         let row_off = py * TILE_SIZE;
@@ -110,26 +91,24 @@ pub fn generate_tile(biome_gen: &WorldBiomeGenerator, key: TileKey) -> MapTile {
             let biome_id = biomes[idx];
             let [r, g, b] = biome_rgb(biome_id);
 
-            let nw_idx = nw_row + px.saturating_sub(grad_step);
-            let slope = (reliefs[idx] - reliefs[nw_idx]).clamp(-0.4, 0.4);
-            // Combine NW directional hillshade with gentle altitude brightness.
-            let alt_tint = (reliefs[idx] * 0.08).clamp(-0.10, 0.12);
-            let shade = if is_water_biome(biome_id) {
-                (1.0 + slope * 0.25 + alt_tint * 0.5).clamp(0.84, 1.14)
+            let mult = if is_water_biome(biome_id) {
+                // Clean, calm water without noisy shading artifacts.
+                1.0_f32
             } else {
-                (1.0 + slope * 1.05 + alt_tint).clamp(0.74, 1.26)
+                let nw_idx = nw_row + px.saturating_sub(grad_step);
+                let slope = (reliefs[idx] - reliefs[nw_idx]).clamp(-0.35, 0.35);
+                let alt_tint = (reliefs[idx] * 0.06).clamp(-0.08, 0.10);
+                let shade = (1.0 + slope * 0.85 + alt_tint).clamp(0.78, 1.20);
+                let mut border = 1.0_f32;
+                if px > 0 && biomes[idx - 1] != biome_id {
+                    border *= 0.93;
+                }
+                if py > 0 && biomes[idx - TILE_SIZE] != biome_id {
+                    border *= 0.93;
+                }
+                shade * border
             };
 
-            // Crisp 1px biome-border darkening for readability.
-            let mut border = 1.0_f32;
-            if px > 0 && biomes[idx - 1] != biome_id {
-                border *= 0.91;
-            }
-            if py > 0 && biomes[idx - TILE_SIZE] != biome_id {
-                border *= 0.91;
-            }
-
-            let mult = shade * border;
             let out = idx * 4;
             rgba[out] = (f32::from(r) * mult).clamp(0.0, 255.0) as u8;
             rgba[out + 1] = (f32::from(g) * mult).clamp(0.0, 255.0) as u8;

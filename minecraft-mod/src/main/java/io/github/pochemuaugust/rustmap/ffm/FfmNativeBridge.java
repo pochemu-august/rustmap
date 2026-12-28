@@ -4,6 +4,7 @@ import io.github.pochemuaugust.rustmap.bridge.CacheStats;
 import io.github.pochemuaugust.rustmap.bridge.NativeBridge;
 import io.github.pochemuaugust.rustmap.bridge.NativeBridgeException;
 import io.github.pochemuaugust.rustmap.bridge.PlayerInfo;
+import io.github.pochemuaugust.rustmap.bridge.StructurePin;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -16,6 +17,8 @@ import java.lang.invoke.MethodHandle;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -69,6 +72,17 @@ public final class FfmNativeBridge implements NativeBridge {
             ValueLayout.JAVA_INT.withName("reserved")
     );
 
+    /** Exact C layout of {@code RmStructurePin} (12 bytes, 4-byte aligned, no padding). */
+    private static final StructLayout STRUCTURE_PIN_LAYOUT = MemoryLayout.structLayout(
+            ValueLayout.JAVA_INT.withName("block_x"),
+            ValueLayout.JAVA_INT.withName("block_z"),
+            ValueLayout.JAVA_INT.withName("kind")
+    );
+    private static final long STRUCTURE_PIN_STRIDE = STRUCTURE_PIN_LAYOUT.byteSize();
+    private static final long OFF_SP_X = offset(STRUCTURE_PIN_LAYOUT, "block_x");
+    private static final long OFF_SP_Z = offset(STRUCTURE_PIN_LAYOUT, "block_z");
+    private static final long OFF_SP_KIND = offset(STRUCTURE_PIN_LAYOUT, "kind");
+
     private static final long OFF_BLOCK_X = offset(PLAYER_INFO_LAYOUT, "block_x");
     private static final long OFF_BLOCK_Y = offset(PLAYER_INFO_LAYOUT, "block_y");
     private static final long OFF_BLOCK_Z = offset(PLAYER_INFO_LAYOUT, "block_z");
@@ -112,6 +126,7 @@ public final class FfmNativeBridge implements NativeBridge {
     private final MethodHandle fnDimensionFromKey;
     private final MethodHandle fnSetWorldSeed;
     private final MethodHandle fnSampleBiomeName;
+    private final MethodHandle fnFindStructures;
     private final MethodHandle fnRender2dMap;
     private final MethodHandle fnContextDescribe;
     private final MethodHandle fnBytesPtr;
@@ -183,6 +198,19 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT
+                    ));
+            this.fnFindStructures = downcall(linker, lookup, "rm_find_structures",
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS
                     ));
             this.fnRender2dMap = downcall(linker, lookup, "rm_render_2d_map",
                     FunctionDescriptor.of(
@@ -365,6 +393,54 @@ public final class FfmNativeBridge implements NativeBridge {
             throw new NativeBridgeException("rm3d_sample_biome_name invocation failed", t);
         }
         return readAndFreeBytes(handle);
+    }
+
+    @Override
+    public List<StructurePin> findStructures(
+            int dimensionId,
+            int minBlockX,
+            int maxBlockX,
+            int minBlockZ,
+            int maxBlockZ,
+            int maxResults
+    ) {
+        ensureOpen();
+        int cap = Math.max(0, Math.min(maxResults, 512));
+        if (cap == 0) {
+            return List.of();
+        }
+        try (Arena callArena = Arena.ofConfined()) {
+            MemorySegment buf = callArena.allocate(STRUCTURE_PIN_LAYOUT, cap);
+            int status = (int) this.fnFindStructures.invokeExact(
+                    this.context,
+                    dimensionId,
+                    minBlockX,
+                    maxBlockX,
+                    minBlockZ,
+                    maxBlockZ,
+                    buf,
+                    cap,
+                    this.outU32
+            );
+            if (status != STATUS_OK) {
+                throw statusException("rm_find_structures", status);
+            }
+            int written = this.outU32.get(ValueLayout.JAVA_INT, 0L);
+            List<StructurePin> list = new ArrayList<>(written);
+            for (int i = 0; i < written; i++) {
+                long base = i * STRUCTURE_PIN_STRIDE;
+                list.add(new StructurePin(
+                        buf.get(ValueLayout.JAVA_INT, base + OFF_SP_X),
+                        buf.get(ValueLayout.JAVA_INT, base + OFF_SP_Z),
+                        buf.get(ValueLayout.JAVA_INT, base + OFF_SP_KIND)
+                ));
+            }
+            return list;
+        } catch (NativeBridgeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new NativeBridgeException("rm_find_structures invocation failed", t);
+        }
     }
 
     @Override
