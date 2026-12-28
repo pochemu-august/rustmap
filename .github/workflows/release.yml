@@ -53,12 +53,10 @@ jobs:
         with:
           pattern: native-*
           path: natives-dist
-      - name: Stage multi-platform natives into resources
+      - name: Stage Windows native library (Linux is built by Gradle cargoBuild)
         run: |
           mkdir -p minecraft-mod/src/main/resources/natives/windows-x86_64
-          mkdir -p minecraft-mod/src/main/resources/natives/linux-x86_64
           cp natives-dist/native-windows-x86_64/rustmap_native.dll minecraft-mod/src/main/resources/natives/windows-x86_64/
-          cp natives-dist/native-linux-x86_64/librustmap_native.so minecraft-mod/src/main/resources/natives/linux-x86_64/
       - name: Build Fabric JAR
         working-directory: minecraft-mod
         run: |
