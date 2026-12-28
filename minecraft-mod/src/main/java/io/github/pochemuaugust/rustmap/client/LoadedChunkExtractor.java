@@ -33,12 +33,12 @@ import net.minecraft.world.level.material.MapColor;
  */
 @Environment(EnvType.CLIENT)
 public final class LoadedChunkExtractor {
-    /** Per-tick extraction budget (8 chunks/tick = 160 chunks/sec at 20 TPS). */
-    public static final int MAX_CHUNKS_PER_TICK = 8;
+    /** Per-tick extraction budget (4 chunks/tick = 80 chunks/sec at 20 TPS, zero stutter). */
+    public static final int MAX_CHUNKS_PER_TICK = 4;
     /** Discovery radius (in chunks) scanned around the player for pre-loaded spawn chunks. */
     public static final int DISCOVERY_RADIUS = 10;
     /** Interval (in client ticks) between automatic re-snapshots of the player's current chunk. */
-    private static final int ACTIVE_CHUNK_REFRESH_TICKS = 40;
+    private static final int ACTIVE_CHUNK_REFRESH_TICKS = 100;
 
     private final ChunkBatchWriter batchWriter = new ChunkBatchWriter(96 * 1024);
     private final ChunkBatchWriter singleChunkWriter = new ChunkBatchWriter(16 * 1024);

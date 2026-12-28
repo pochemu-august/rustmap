@@ -277,8 +277,9 @@ impl TileCache {
             return 0;
         }
 
-        // Replace any stale queued job with the latest visible tiles (bounded batch).
-        let batch_len = missing.len().min(32);
+        // Replace any stale queued job with a compact batch (12 tiles) so completed tiles arrive
+        // smoothly every ~10ms while panning/zooming.
+        let batch_len = missing.len().min(12);
         missing.truncate(batch_len);
         for &k in &missing {
             self.in_flight.insert(k);

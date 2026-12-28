@@ -324,8 +324,9 @@ impl LegacyRandom {
         }
     }
 
+    /// Generates the next signed 32-bit integer (`java.util.Random.nextInt()`).
     #[inline]
-    fn next_i32(&mut self) -> i32 {
+    pub fn next_i32(&mut self) -> i32 {
         self.next(32)
     }
 

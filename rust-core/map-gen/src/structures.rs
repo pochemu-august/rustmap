@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 
 use map_core::Dimension;
-use rayon::prelude::*;
 
 use crate::biome_colors::biome_name;
 use crate::climate::WorldBiomeGenerator;
@@ -374,21 +373,25 @@ fn scan_spec_center_out(
     limit: usize,
     out: &mut Vec<StructurePin>,
 ) {
-    let min_rx = min_cx.div_euclid(spec.spacing);
-    let max_rx = max_cx.div_euclid(spec.spacing);
-    let min_rz = min_cz.div_euclid(spec.spacing);
-    let max_rz = max_cz.div_euclid(spec.spacing);
+    let raw_min_rx = min_cx.div_euclid(spec.spacing);
+    let raw_max_rx = max_cx.div_euclid(spec.spacing);
+    let raw_min_rz = min_cz.div_euclid(spec.spacing);
+    let raw_max_rz = max_cz.div_euclid(spec.spacing);
 
-    let count_x = i64::from(max_rx - min_rx + 1);
-    let count_z = i64::from(max_rz - min_rz + 1);
-    if count_x * count_z > 6400 {
-        return;
-    }
+    let center_rx = (raw_min_rx + raw_max_rx) / 2;
+    let center_rz = (raw_min_rz + raw_max_rz) / 2;
 
-    let center_rx = (min_rx + max_rx) / 2;
-    let center_rz = (min_rz + max_rz) / 2;
-    let mut regions: Vec<(i32, i32)> =
-        Vec::with_capacity(usize::try_from(count_x * count_z).unwrap_or(0));
+    // Clamp region window around center instead of returning empty so structures near the center
+    // never vanish suddenly at wide zoom levels.
+    let max_half_span = 18;
+    let min_rx = raw_min_rx.max(center_rx - max_half_span);
+    let max_rx = raw_max_rx.min(center_rx + max_half_span);
+    let min_rz = raw_min_rz.max(center_rz - max_half_span);
+    let max_rz = raw_max_rz.min(center_rz + max_half_span);
+
+    let count_x = usize::try_from(max_rx - min_rx + 1).unwrap_or(0);
+    let count_z = usize::try_from(max_rz - min_rz + 1).unwrap_or(0);
+    let mut regions: Vec<(i32, i32)> = Vec::with_capacity(count_x * count_z);
     for rz in min_rz..=max_rz {
         for rx in min_rx..=max_rx {
             regions.push((rx, rz));
@@ -404,55 +407,91 @@ fn scan_spec_center_out(
     let kind_u8 = spec.kind as u8;
     let mut added = 0usize;
 
-    // Process center-out in batches of 128 so rayon evaluates cache misses in parallel across all
-    // CPU cores while still exiting early as soon as `limit` structures are found.
-    for batch in regions.chunks(128) {
-        let mut misses: Vec<(i32, i32)> = Vec::new();
-        for &(rx, rz) in batch {
-            if !cache.regions.contains_key(&(dim_u8, kind_u8, rx, rz)) {
-                misses.push((rx, rz));
-            }
-        }
-        if !misses.is_empty() {
-            let computed: Vec<((i32, i32), Option<StructurePin>)> = misses
-                .par_iter()
-                .map(|&(rx, rz)| {
-                    let (cx, cz) = potential_chunk(seed, rx, rz, spec);
-                    let bx = cx * 16 + 8;
-                    let bz = cz * 16 + 8;
-                    let sample = biome_gen.sample_block(dimension, bx, bz);
-                    let pin = if biome_allows_structure(spec.kind, biome_name(sample.biome_id)) {
-                        Some(StructurePin {
-                            block_x: bx,
-                            block_z: bz,
-                            kind: spec.kind,
-                        })
-                    } else {
-                        None
-                    };
-                    ((rx, rz), pin)
-                })
-                .collect();
-            cache.ensure_capacity(computed.len());
-            for ((rx, rz), pin) in computed {
-                cache.regions.insert((dim_u8, kind_u8, rx, rz), pin);
-            }
-        }
+    // Single-threaded with per-region cache so we never starve TileCache's rayon worker pool.
+    for (rx, rz) in regions {
+        let key = (dim_u8, kind_u8, rx, rz);
+        let pin_opt = if let Some(&cached) = cache.regions.get(&key) {
+            cached
+        } else {
+            let computed = evaluate_spec_region(biome_gen, dimension, seed, spec, rx, rz);
+            cache.ensure_capacity(1);
+            cache.regions.insert(key, computed);
+            computed
+        };
 
-        for &(rx, rz) in batch {
-            if let Some(Some(pin)) = cache.regions.get(&(dim_u8, kind_u8, rx, rz)) {
-                let cx = pin.block_x >> 4;
-                let cz = pin.block_z >> 4;
-                if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
-                    out.push(*pin);
-                    added += 1;
-                    if added >= limit {
-                        return;
-                    }
+        if let Some(pin) = pin_opt {
+            let cx = pin.block_x >> 4;
+            let cz = pin.block_z >> 4;
+            if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
+                out.push(pin);
+                added += 1;
+                if added >= limit {
+                    return;
                 }
             }
         }
     }
+}
+
+fn evaluate_spec_region(
+    biome_gen: &WorldBiomeGenerator,
+    dimension: Dimension,
+    seed: i64,
+    spec: PlacementSpec,
+    rx: i32,
+    rz: i32,
+) -> Option<StructurePin> {
+    let (cx, cz) = potential_chunk(seed, rx, rz, spec);
+    if spec.kind == StructureKind::PillagerOutpost {
+        // Exact vanilla pillager_outposts.json: frequency=0.2 (legacy_type_1) + 10-chunk village
+        // exclusion zone. Rejects ~82% of regions in nanoseconds before biome sampling.
+        if !legacy_pillager_outpost_reducer(seed, cx, cz) || is_near_village_candidate(seed, cx, cz)
+        {
+            return None;
+        }
+    }
+    let bx = cx * 16 + 8;
+    let bz = cz * 16 + 8;
+    let sample = biome_gen.sample_block(dimension, bx, bz);
+    if biome_allows_structure(spec.kind, biome_name(sample.biome_id)) {
+        Some(StructurePin {
+            block_x: bx,
+            block_z: bz,
+            kind: spec.kind,
+        })
+    } else {
+        None
+    }
+}
+
+/// Exact vanilla `StructurePlacement.legacyPillagerOutpostReducer` (`frequency = 0.2`).
+#[inline]
+fn legacy_pillager_outpost_reducer(seed: i64, chunk_x: i32, chunk_z: i32) -> bool {
+    let i = chunk_x >> 4;
+    let j = chunk_z >> 4;
+    let mixed = i64::from(i ^ (j << 4)) ^ seed;
+    let mut rng = LegacyRandom::new(mixed);
+    let _ = rng.next_i32();
+    rng.next_int_bound(5) == 0
+}
+
+/// Exact vanilla `exclusion_zone` (`chunk_count = 10`, `other_set = minecraft:villages`).
+#[inline]
+fn is_near_village_candidate(seed: i64, chunk_x: i32, chunk_z: i32) -> bool {
+    let village_spec = OVERWORLD_SPECS[0];
+    let min_rx = (chunk_x - 10).div_euclid(village_spec.spacing);
+    let max_rx = (chunk_x + 10).div_euclid(village_spec.spacing);
+    let min_rz = (chunk_z - 10).div_euclid(village_spec.spacing);
+    let max_rz = (chunk_z + 10).div_euclid(village_spec.spacing);
+    for rz in min_rz..=max_rz {
+        for rx in min_rx..=max_rx {
+            let (vx, vz) = potential_chunk(seed, rx, rz, village_spec);
+            if (vx - chunk_x).abs() <= 10 && (vz - chunk_z).abs() <= 10 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,21 +509,23 @@ fn scan_nether_center_out(
     out: &mut Vec<StructurePin>,
 ) {
     let spec = NETHER_COMPLEX_SPEC;
-    let min_rx = min_cx.div_euclid(spec.spacing);
-    let max_rx = max_cx.div_euclid(spec.spacing);
-    let min_rz = min_cz.div_euclid(spec.spacing);
-    let max_rz = max_cz.div_euclid(spec.spacing);
+    let raw_min_rx = min_cx.div_euclid(spec.spacing);
+    let raw_max_rx = max_cx.div_euclid(spec.spacing);
+    let raw_min_rz = min_cz.div_euclid(spec.spacing);
+    let raw_max_rz = max_cz.div_euclid(spec.spacing);
 
-    let count_x = i64::from(max_rx - min_rx + 1);
-    let count_z = i64::from(max_rz - min_rz + 1);
-    if count_x * count_z > 6400 {
-        return;
-    }
+    let center_rx = (raw_min_rx + raw_max_rx) / 2;
+    let center_rz = (raw_min_rz + raw_max_rz) / 2;
 
-    let center_rx = (min_rx + max_rx) / 2;
-    let center_rz = (min_rz + max_rz) / 2;
-    let mut regions: Vec<(i32, i32)> =
-        Vec::with_capacity(usize::try_from(count_x * count_z).unwrap_or(0));
+    let max_half_span = 18;
+    let min_rx = raw_min_rx.max(center_rx - max_half_span);
+    let max_rx = raw_max_rx.min(center_rx + max_half_span);
+    let min_rz = raw_min_rz.max(center_rz - max_half_span);
+    let max_rz = raw_max_rz.min(center_rz + max_half_span);
+
+    let count_x = usize::try_from(max_rx - min_rx + 1).unwrap_or(0);
+    let count_z = usize::try_from(max_rz - min_rz + 1).unwrap_or(0);
+    let mut regions: Vec<(i32, i32)> = Vec::with_capacity(count_x * count_z);
     for rz in min_rz..=max_rz {
         for rx in min_rx..=max_rx {
             regions.push((rx, rz));
@@ -500,71 +541,58 @@ fn scan_nether_center_out(
     let complex_tag = 250u8;
     let mut added = 0usize;
 
-    for batch in regions.chunks(128) {
-        let mut misses: Vec<(i32, i32)> = Vec::new();
-        for &(rx, rz) in batch {
-            if !cache.regions.contains_key(&(dim_u8, complex_tag, rx, rz)) {
-                misses.push((rx, rz));
-            }
-        }
-        if !misses.is_empty() {
-            let computed: Vec<((i32, i32), Option<StructurePin>)> = misses
-                .par_iter()
-                .map(|&(rx, rz)| {
-                    let (cx, cz) = potential_chunk(seed, rx, rz, spec);
-                    let mut rng = region_rng(seed, rx, rz, spec.salt);
-                    let _ = rng.next_int_bound(spec.spacing - spec.separation);
-                    let _ = rng.next_int_bound(spec.spacing - spec.separation);
-                    let is_fortress = rng.next_int_bound(5) < 2;
+    for (rx, rz) in regions {
+        let key = (dim_u8, complex_tag, rx, rz);
+        let pin_opt = if let Some(&cached) = cache.regions.get(&key) {
+            cached
+        } else {
+            let (cx, cz) = potential_chunk(seed, rx, rz, spec);
+            let mut rng = region_rng(seed, rx, rz, spec.salt);
+            let _ = rng.next_int_bound(spec.spacing - spec.separation);
+            let _ = rng.next_int_bound(spec.spacing - spec.separation);
+            let is_fortress = rng.next_int_bound(5) < 2;
 
-                    let bx = cx * 16 + 8;
-                    let bz = cz * 16 + 8;
-                    let pin = if is_fortress {
-                        Some(StructurePin {
-                            block_x: bx,
-                            block_z: bz,
-                            kind: StructureKind::NetherFortress,
-                        })
-                    } else {
-                        let bname =
-                            biome_name(biome_gen.sample_block(Dimension::Nether, bx, bz).biome_id);
-                        if bname == "basalt_deltas" {
-                            None
-                        } else {
-                            Some(StructurePin {
-                                block_x: bx,
-                                block_z: bz,
-                                kind: StructureKind::BastionRemnant,
-                            })
-                        }
-                    };
-                    ((rx, rz), pin)
+            let bx = cx * 16 + 8;
+            let bz = cz * 16 + 8;
+            let computed = if is_fortress {
+                Some(StructurePin {
+                    block_x: bx,
+                    block_z: bz,
+                    kind: StructureKind::NetherFortress,
                 })
-                .collect();
-            cache.ensure_capacity(computed.len());
-            for ((rx, rz), pin) in computed {
-                cache.regions.insert((dim_u8, complex_tag, rx, rz), pin);
-            }
-        }
-
-        for &(rx, rz) in batch {
-            if let Some(Some(pin)) = cache.regions.get(&(dim_u8, complex_tag, rx, rz)) {
-                let wanted = match pin.kind {
-                    StructureKind::NetherFortress => want_fortress,
-                    StructureKind::BastionRemnant => want_bastion,
-                    _ => false,
-                };
-                if !wanted {
-                    continue;
+            } else {
+                let bname = biome_name(biome_gen.sample_block(Dimension::Nether, bx, bz).biome_id);
+                if bname == "basalt_deltas" {
+                    None
+                } else {
+                    Some(StructurePin {
+                        block_x: bx,
+                        block_z: bz,
+                        kind: StructureKind::BastionRemnant,
+                    })
                 }
-                let cx = pin.block_x >> 4;
-                let cz = pin.block_z >> 4;
-                if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
-                    out.push(*pin);
-                    added += 1;
-                    if added >= limit {
-                        return;
-                    }
+            };
+            cache.ensure_capacity(1);
+            cache.regions.insert(key, computed);
+            computed
+        };
+
+        if let Some(pin) = pin_opt {
+            let wanted = match pin.kind {
+                StructureKind::NetherFortress => want_fortress,
+                StructureKind::BastionRemnant => want_bastion,
+                _ => false,
+            };
+            if !wanted {
+                continue;
+            }
+            let cx = pin.block_x >> 4;
+            let cz = pin.block_z >> 4;
+            if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
+                out.push(pin);
+                added += 1;
+                if added >= limit {
+                    return;
                 }
             }
         }

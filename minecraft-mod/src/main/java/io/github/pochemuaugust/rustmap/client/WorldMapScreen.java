@@ -9,7 +9,6 @@ import io.github.pochemuaugust.rustmap.client.RustMapClient.DeathPoint;
 import io.github.pochemuaugust.rustmap.client.render.Map2dCamera;
 import io.github.pochemuaugust.rustmap.client.render.Map2dRenderer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -46,8 +45,16 @@ public final class WorldMapScreen extends Screen {
     private static final Logger LOGGER = LoggerFactory.getLogger(RustMapClient.MOD_ID);
     private static final double KEY_PAN_PIXELS_PER_SEC = 440.0;
     private static final double KEY_ZOOM_PER_SEC = 2.6;
-    private static final double MAX_STRUCTURE_BPP = 48.0;
-    private static final int ICON_GRID_CELL = 18;
+    private static final double COMMON_STRUCTURE_MAX_BPP = 20.0;
+    private static final double RARE_STRUCTURE_MAX_BPP = 56.0;
+    private static final int RARE_STRUCTURES_MASK =
+            StructurePin.bit(StructurePin.OCEAN_MONUMENT)
+                    | StructurePin.bit(StructurePin.WOODLAND_MANSION)
+                    | StructurePin.bit(StructurePin.ANCIENT_CITY)
+                    | StructurePin.bit(StructurePin.NETHER_FORTRESS)
+                    | StructurePin.bit(StructurePin.BASTION_REMNANT)
+                    | StructurePin.bit(StructurePin.END_CITY);
+    private static final long STRUCTURE_QUERY_MIN_INTERVAL_NANOS = 120_000_000L;
 
     // Unified Obsidian Dark Design Tokens (identical across toolbar, drawer, tooltips, and RMB menu)
     private static final int COL_PANEL_BG = 0xEE0B0D12;
@@ -154,7 +161,7 @@ public final class WorldMapScreen extends Screen {
     private int ctxWorldX;
     private int ctxWorldZ;
 
-    // Padded structure viewport cache + reusable anti-overlap grid (zero per-frame allocations)
+    // Padded structure viewport cache with query throttling (zero flicker, zero drag stalls)
     private List<StructurePin> cachedStructures = List.of();
     private int lastStructDim = Integer.MIN_VALUE;
     private int lastStructMask = Integer.MIN_VALUE;
@@ -162,7 +169,7 @@ public final class WorldMapScreen extends Screen {
     private int lastStructMaxX = Integer.MIN_VALUE;
     private int lastStructMinZ = Integer.MIN_VALUE;
     private int lastStructMaxZ = Integer.MIN_VALUE;
-    private boolean[] occupiedIconGrid = new boolean[0];
+    private long lastStructQueryNanos;
 
     private record HoveredMarker(String title, int x, int z, int accentColor) {
     }
@@ -341,10 +348,16 @@ public final class WorldMapScreen extends Screen {
 
         // 2. Render structure, world-spawn, and death-point item icons on the map.
         HoveredMarker hovered = null;
+        double currentBpp = this.camera.blocksPerPixel();
         if (this.activeSeed.isPresent()
                 && this.structureMask != 0
-                && this.camera.blocksPerPixel() <= MAX_STRUCTURE_BPP) {
-            hovered = renderStructureIcons(guiGraphics, dimId, mouseX, mouseY, pointerOverUi);
+                && currentBpp <= RARE_STRUCTURE_MAX_BPP) {
+            int effectiveMask = currentBpp <= COMMON_STRUCTURE_MAX_BPP
+                    ? this.structureMask
+                    : (this.structureMask & RARE_STRUCTURES_MASK);
+            if (effectiveMask != 0) {
+                hovered = renderStructureIcons(guiGraphics, dimId, effectiveMask, now, mouseX, mouseY, pointerOverUi);
+            }
         }
         if (this.showSpawn) {
             HoveredMarker sp = renderSpawnMarker(guiGraphics, level, dimKey, mouseX, mouseY, pointerOverUi);
@@ -394,6 +407,8 @@ public final class WorldMapScreen extends Screen {
     private HoveredMarker renderStructureIcons(
             GuiGraphicsExtractor guiGraphics,
             int dimId,
+            int effectiveMask,
+            long nowNanos,
             int mouseX,
             int mouseY,
             boolean pointerOverUi
@@ -403,40 +418,33 @@ public final class WorldMapScreen extends Screen {
         int viewMinZ = this.camera.screenToBlockZ(0, this.height);
         int viewMaxZ = this.camera.screenToBlockZ(this.height, this.height);
 
-        // Query a 1.9x padded viewport so panning rarely triggers FFI calls; Rust's per-region
-        // StructureCache + rayon makes cache misses sub-millisecond.
-        if (dimId != this.lastStructDim
-                || this.structureMask != this.lastStructMask
-                || viewMinX < this.lastStructMinX
+        boolean filterChanged = dimId != this.lastStructDim || effectiveMask != this.lastStructMask;
+        boolean viewportOutOfCache = viewMinX < this.lastStructMinX
                 || viewMaxX > this.lastStructMaxX
                 || viewMinZ < this.lastStructMinZ
-                || viewMaxZ > this.lastStructMaxZ) {
-            int padX = Math.max(512, (int) ((viewMaxX - viewMinX) * 0.45));
-            int padZ = Math.max(512, (int) ((viewMaxZ - viewMinZ) * 0.45));
+                || viewMaxZ > this.lastStructMaxZ;
+
+        if (filterChanged
+                || (viewportOutOfCache
+                        && nowNanos - this.lastStructQueryNanos >= STRUCTURE_QUERY_MIN_INTERVAL_NANOS)) {
+            int padX = Math.max(256, Math.min(2048, (int) ((viewMaxX - viewMinX) * 0.25)));
+            int padZ = Math.max(256, Math.min(2048, (int) ((viewMaxZ - viewMinZ) * 0.25)));
             this.lastStructDim = dimId;
-            this.lastStructMask = this.structureMask;
+            this.lastStructMask = effectiveMask;
             this.lastStructMinX = viewMinX - padX;
             this.lastStructMaxX = viewMaxX + padX;
             this.lastStructMinZ = viewMinZ - padZ;
             this.lastStructMaxZ = viewMaxZ + padZ;
+            this.lastStructQueryNanos = nowNanos;
             this.cachedStructures = this.bridge.findStructures(
                     dimId,
                     this.lastStructMinX,
                     this.lastStructMaxX,
                     this.lastStructMinZ,
                     this.lastStructMaxZ,
-                    this.structureMask,
-                    768
+                    effectiveMask,
+                    256
             );
-        }
-
-        int gridCols = (this.width / ICON_GRID_CELL) + 2;
-        int gridRows = (this.height / ICON_GRID_CELL) + 2;
-        int gridSize = gridCols * gridRows;
-        if (this.occupiedIconGrid.length < gridSize) {
-            this.occupiedIconGrid = new boolean[gridSize];
-        } else {
-            Arrays.fill(this.occupiedIconGrid, 0, gridSize, false);
         }
 
         double bpp = this.camera.blocksPerPixel();
@@ -450,16 +458,6 @@ public final class WorldMapScreen extends Screen {
             if (sx < -16 || sx > this.width + 16 || sy < -16 || sy > this.height + 16) {
                 continue;
             }
-            // Spatial anti-overlap grid: prevents overlapping stacks of ItemStack renders at wide
-            // zoom levels, keeping panning silky-smooth (60-144+ FPS).
-            int gx = Math.max(0, Math.min(gridCols - 1, sx / ICON_GRID_CELL));
-            int gy = Math.max(0, Math.min(gridRows - 1, sy / ICON_GRID_CELL));
-            int cell = gy * gridCols + gx;
-            if (this.occupiedIconGrid[cell]) {
-                continue;
-            }
-            this.occupiedIconGrid[cell] = true;
-
             int kind = pin.kind();
             int accent = StructurePin.accentColor(kind);
             ItemStack icon = (kind >= 0 && kind < STRUCTURE_ICONS.length)

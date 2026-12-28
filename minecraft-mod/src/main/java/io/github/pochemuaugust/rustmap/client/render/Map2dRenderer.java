@@ -34,7 +34,7 @@ import net.minecraft.resources.Identifier;
  */
 @Environment(EnvType.CLIENT)
 public final class Map2dRenderer implements AutoCloseable {
-    private static final int MAX_TEXTURE_DIM = 960;
+    private static final int MAX_TEXTURE_DIM = 800;
     private static final Identifier TEXTURE_ID =
             Identifier.fromNamespaceAndPath("rustmap", "dynamic/map_2d");
 

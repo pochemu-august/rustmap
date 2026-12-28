@@ -40,7 +40,7 @@ import org.slf4j.LoggerFactory;
 public final class WorldMapDiskStorage {
     private static final Logger LOGGER = LoggerFactory.getLogger(RustMapClient.MOD_ID);
     private static final int REGION_MAGIC = 0x524D5231; // "RMR1"
-    private static final int MAX_CHUNKS_PER_LOAD_TICK = 48;
+    private static final int MAX_CHUNKS_PER_LOAD_TICK = 12;
 
     private record RegionKey(String dimFolder, int rx, int rz) {
     }
@@ -111,7 +111,7 @@ public final class WorldMapDiskStorage {
             return;
         }
         long now = System.nanoTime();
-        if (now - this.lastFlushNanos < 5_000_000_000L) {
+        if (now - this.lastFlushNanos < 30_000_000_000L) {
             return;
         }
         this.lastFlushNanos = now;
