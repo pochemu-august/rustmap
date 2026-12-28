@@ -9,7 +9,7 @@ import java.util.Optional;
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 7;
+    int EXPECTED_ABI_VERSION = 8;
 
     /** Returned by {@link #dimensionFromKey(String)} for an unrecognised registry key. */
     int DIMENSION_UNKNOWN = -1;
@@ -44,8 +44,8 @@ public interface NativeBridge extends AutoCloseable {
     Optional<String> sampleBiomeName(int dimensionId, int blockX, int blockZ);
 
     /**
-     * Finds vanilla structure placements (villages, outposts, temples, monuments, mansions,
-     * ancient cities, fortresses, bastions, end cities) inside the given world block rectangle.
+     * Finds vanilla structure placements matching {@code enabledMask} inside the given block
+     * rectangle using fair per-kind quotas and center-out scanning.
      */
     List<StructurePin> findStructures(
             int dimensionId,
@@ -53,7 +53,20 @@ public interface NativeBridge extends AutoCloseable {
             int maxBlockX,
             int minBlockZ,
             int maxBlockZ,
+            int enabledMask,
             int maxResults
+    );
+
+    /**
+     * Finds the nearest structure matching {@code enabledMask} within {@code maxRadiusBlocks}
+     * of {@code (centerX, centerZ)}.
+     */
+    Optional<StructurePin> findNearestStructure(
+            int dimensionId,
+            int centerX,
+            int centerZ,
+            int enabledMask,
+            int maxRadiusBlocks
     );
 
     /**

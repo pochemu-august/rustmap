@@ -4,8 +4,13 @@ import com.mojang.blaze3d.platform.InputConstants;
 import io.github.pochemuaugust.rustmap.bridge.NativeBridge;
 import io.github.pochemuaugust.rustmap.bridge.NativeBridgeException;
 import io.github.pochemuaugust.rustmap.bridge.NativeLibraryLoader;
+import io.github.pochemuaugust.rustmap.bridge.StructurePin;
 import io.github.pochemuaugust.rustmap.client.render.Map2dCamera;
 import io.github.pochemuaugust.rustmap.client.render.Map2dRenderer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 import java.util.OptionalLong;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.api.EnvType;
@@ -20,32 +25,43 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.GlobalPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Client entrypoint for the RustMap 2D Seed Atlas (Minecraft 26.4.1 / Fabric / Vulkan &amp; OpenGL).
+ * Client entrypoint for RustMap (Minecraft 26.4.1 / Fabric / Vulkan &amp; OpenGL).
  */
 @Environment(EnvType.CLIENT)
 public final class RustMapClient implements ClientModInitializer {
     public static final String MOD_ID = "rustmap";
     private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+    private static final int MAX_RECORDED_DEATHS = 12;
+
+    /** Recorded player death waypoint. */
+    public record DeathPoint(String dimensionKey, int x, int y, int z) {
+    }
 
     private final LoadedChunkExtractor chunkExtractor = new LoadedChunkExtractor();
     private final Map2dCamera mapCamera = new Map2dCamera();
     private final Map2dRenderer map2dRenderer = new Map2dRenderer();
+    private final List<DeathPoint> deathPoints = new ArrayList<>();
 
     private KeyMapping openMapKey;
     private NativeBridge bridge;
     private String disabledReason;
 
     private boolean showRealChunks = true;
-    private boolean showStructures = true;
+    private int structureMask = StructurePin.ALL_MASK;
+    private boolean showSpawn = true;
+    private boolean showDeaths = true;
     private boolean showDetails = false;
     private OptionalLong activeSeed = OptionalLong.empty();
     private boolean seedSyncedForCurrentWorld;
+    private boolean wasPlayerAlive = true;
 
     @Override
     public void onInitializeClient() {
@@ -80,7 +96,7 @@ public final class RustMapClient implements ClientModInitializer {
         try {
             this.bridge = NativeLibraryLoader.loadBundled();
             LOGGER.info(
-                    "Loaded RustMap 2D Atlas native core (ABI v{}, live objects={})",
+                    "Loaded RustMap native core (ABI v{}, live objects={})",
                     this.bridge.abiVersion(),
                     this.bridge.liveObjects()
             );
@@ -95,6 +111,7 @@ public final class RustMapClient implements ClientModInitializer {
         ClientLevel level = client.level;
         if (player != null && level != null && this.bridge != null) {
             syncSingleplayerSeedIfNeeded(client);
+            trackPlayerDeaths(player, level);
 
             int playerChunkX = ((int) Math.floor(player.getX())) >> 4;
             int playerChunkZ = ((int) Math.floor(player.getZ())) >> 4;
@@ -107,6 +124,41 @@ public final class RustMapClient implements ClientModInitializer {
 
         while (this.openMapKey.consumeClick()) {
             handleMapKeyPress(client);
+        }
+    }
+
+    private void trackPlayerDeaths(LocalPlayer player, ClientLevel level) {
+        boolean alive = player.isAlive();
+        if (this.wasPlayerAlive && !alive) {
+            recordDeath(
+                    level.dimension().identifier().toString(),
+                    (int) Math.floor(player.getX()),
+                    (int) Math.floor(player.getY()),
+                    (int) Math.floor(player.getZ())
+            );
+        }
+        this.wasPlayerAlive = alive;
+
+        // Also sync vanilla's persisted last death location (recovery compass target).
+        Optional<GlobalPos> lastDeath = player.getLastDeathLocation();
+        if (lastDeath.isPresent()) {
+            GlobalPos gp = lastDeath.get();
+            BlockPos pos = gp.pos();
+            recordDeath(gp.dimension().identifier().toString(), pos.getX(), pos.getY(), pos.getZ());
+        }
+    }
+
+    private void recordDeath(String dimKey, int x, int y, int z) {
+        for (DeathPoint existing : this.deathPoints) {
+            if (existing.dimensionKey().equals(dimKey)
+                    && Math.abs(existing.x() - x) <= 2
+                    && Math.abs(existing.z() - z) <= 2) {
+                return;
+            }
+        }
+        this.deathPoints.add(0, new DeathPoint(dimKey, x, y, z));
+        while (this.deathPoints.size() > MAX_RECORDED_DEATHS) {
+            this.deathPoints.remove(this.deathPoints.size() - 1);
         }
     }
 
@@ -154,11 +206,16 @@ public final class RustMapClient implements ClientModInitializer {
                 this.chunkExtractor,
                 this.openMapKey,
                 this.showRealChunks,
-                this.showStructures,
+                this.structureMask,
+                this.showSpawn,
+                this.showDeaths,
                 this.showDetails,
                 this.activeSeed,
+                Collections.unmodifiableList(this.deathPoints),
                 v -> this.showRealChunks = v,
-                v -> this.showStructures = v,
+                m -> this.structureMask = m,
+                v -> this.showSpawn = v,
+                v -> this.showDeaths = v,
                 v -> this.showDetails = v,
                 s -> this.activeSeed = s
         ));
@@ -166,6 +223,8 @@ public final class RustMapClient implements ClientModInitializer {
 
     private void resetWorldState() {
         this.chunkExtractor.reset();
+        this.deathPoints.clear();
+        this.wasPlayerAlive = true;
         this.seedSyncedForCurrentWorld = false;
         this.activeSeed = OptionalLong.empty();
         if (this.bridge != null) {

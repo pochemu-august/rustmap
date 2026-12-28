@@ -2,10 +2,6 @@ package io.github.pochemuaugust.rustmap.bridge;
 
 /**
  * Located vanilla Minecraft 26.4.1 structure candidate from the native seed engine.
- *
- * @param blockX world block X ({@code chunkX * 16 + 8})
- * @param blockZ world block Z ({@code chunkZ * 16 + 8})
- * @param kind   structure type id ({@code 0..=10})
  */
 public record StructurePin(int blockX, int blockZ, int kind) {
     public static final int VILLAGE = 0;
@@ -20,57 +16,64 @@ public record StructurePin(int blockX, int blockZ, int kind) {
     public static final int BASTION_REMNANT = 9;
     public static final int END_CITY = 10;
 
-    /** Short 1-2 character map badge label. */
-    public String shortCode() {
-        return switch (this.kind) {
-            case VILLAGE -> "V";
-            case PILLAGER_OUTPOST -> "P";
-            case DESERT_PYRAMID -> "D";
-            case JUNGLE_TEMPLE -> "J";
-            case SWAMP_HUT -> "H";
-            case OCEAN_MONUMENT -> "M";
-            case WOODLAND_MANSION -> "W";
-            case ANCIENT_CITY -> "A";
-            case NETHER_FORTRESS -> "F";
-            case BASTION_REMNANT -> "B";
-            case END_CITY -> "E";
-            default -> "?";
+    public static final int KIND_COUNT = 11;
+    public static final int ALL_MASK = (1 << KIND_COUNT) - 1;
+
+    public static int bit(int kind) {
+        return 1 << kind;
+    }
+
+    /** Translation key for this structure kind. */
+    public static String translationKey(int kind) {
+        return switch (kind) {
+            case VILLAGE -> "structure.rustmap.village";
+            case PILLAGER_OUTPOST -> "structure.rustmap.outpost";
+            case DESERT_PYRAMID -> "structure.rustmap.desert_pyramid";
+            case JUNGLE_TEMPLE -> "structure.rustmap.jungle_temple";
+            case SWAMP_HUT -> "structure.rustmap.swamp_hut";
+            case OCEAN_MONUMENT -> "structure.rustmap.ocean_monument";
+            case WOODLAND_MANSION -> "structure.rustmap.mansion";
+            case ANCIENT_CITY -> "structure.rustmap.ancient_city";
+            case NETHER_FORTRESS -> "structure.rustmap.nether_fortress";
+            case BASTION_REMNANT -> "structure.rustmap.bastion";
+            case END_CITY -> "structure.rustmap.end_city";
+            default -> "structure.rustmap.unknown";
         };
     }
 
-    /** Human-readable display name. */
-    public String displayName() {
-        return switch (this.kind) {
-            case VILLAGE -> "Village";
-            case PILLAGER_OUTPOST -> "Pillager Outpost";
-            case DESERT_PYRAMID -> "Desert Pyramid";
-            case JUNGLE_TEMPLE -> "Jungle Temple";
-            case SWAMP_HUT -> "Swamp Hut";
-            case OCEAN_MONUMENT -> "Ocean Monument";
-            case WOODLAND_MANSION -> "Woodland Mansion";
-            case ANCIENT_CITY -> "Ancient City";
-            case NETHER_FORTRESS -> "Nether Fortress";
-            case BASTION_REMNANT -> "Bastion Remnant";
-            case END_CITY -> "End City";
-            default -> "Structure";
-        };
-    }
-
-    /** High-contrast ARGB pin fill color. */
-    public int argbColor() {
-        return switch (this.kind) {
+    /** Accent border ARGB color for this structure kind. */
+    public static int accentColor(int kind) {
+        return switch (kind) {
             case VILLAGE -> 0xFFE8B43C;
-            case PILLAGER_OUTPOST -> 0xFFD84A4A;
+            case PILLAGER_OUTPOST -> 0xFFE05252;
             case DESERT_PYRAMID -> 0xFFF2D06B;
-            case JUNGLE_TEMPLE -> 0xFF42B854;
-            case SWAMP_HUT -> 0xFF8C52CC;
-            case OCEAN_MONUMENT -> 0xFF34C8D8;
-            case WOODLAND_MANSION -> 0xFF8B5A3C;
-            case ANCIENT_CITY -> 0xFF2E88A8;
-            case NETHER_FORTRESS -> 0xFFB83232;
-            case BASTION_REMNANT -> 0xFFD49A2A;
-            case END_CITY -> 0xFFD878E8;
-            default -> 0xFFFFFFFF;
+            case JUNGLE_TEMPLE -> 0xFF48C45E;
+            case SWAMP_HUT -> 0xFFA264E0;
+            case OCEAN_MONUMENT -> 0xFF3CCCE0;
+            case WOODLAND_MANSION -> 0xFFC28258;
+            case ANCIENT_CITY -> 0xFF3CA4CC;
+            case NETHER_FORTRESS -> 0xFFD84646;
+            case BASTION_REMNANT -> 0xFFE8B038;
+            case END_CITY -> 0xFFE088F0;
+            default -> 0xFF94A6C2;
+        };
+    }
+
+    /** Returns structure kinds valid in {@code dimensionId} (0=Overworld, 1=Nether, 2=End). */
+    public static int[] kindsForDimension(int dimensionId) {
+        return switch (dimensionId) {
+            case 1 -> new int[]{NETHER_FORTRESS, BASTION_REMNANT};
+            case 2 -> new int[]{END_CITY};
+            default -> new int[]{
+                    VILLAGE,
+                    PILLAGER_OUTPOST,
+                    DESERT_PYRAMID,
+                    JUNGLE_TEMPLE,
+                    SWAMP_HUT,
+                    OCEAN_MONUMENT,
+                    WOODLAND_MANSION,
+                    ANCIENT_CITY
+            };
         };
     }
 }

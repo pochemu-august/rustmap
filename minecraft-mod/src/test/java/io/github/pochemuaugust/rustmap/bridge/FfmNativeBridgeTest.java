@@ -55,8 +55,13 @@ class FfmNativeBridgeTest {
             assertTrue(bridge.sampleBiomeName(1, -1024, 2048).isPresent());
             assertEquals(Optional.of("the_end"), bridge.sampleBiomeName(2, 0, 0));
 
-            List<StructurePin> structs = bridge.findStructures(0, -2048, 2048, -2048, 2048, 128);
+            List<StructurePin> structs = bridge.findStructures(
+                    0, -4096, 4096, -4096, 4096, StructurePin.ALL_MASK, 512);
             assertFalse(structs.isEmpty());
+            assertTrue(structs.stream().anyMatch(p -> p.kind() == StructurePin.VILLAGE));
+            assertTrue(structs.stream().anyMatch(p -> p.kind() != StructurePin.VILLAGE));
+            assertTrue(bridge.findNearestStructure(
+                    0, 0, 0, StructurePin.bit(StructurePin.VILLAGE), 16_000).isPresent());
 
             // Ingest a bright red real chunk at (0, 0).
             VoxelMaterial brightRed = VoxelMaterial.solid(VoxelMaterial.packRgba(255, 0, 0, 255), 0);

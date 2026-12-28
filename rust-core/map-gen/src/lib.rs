@@ -14,7 +14,10 @@ pub mod vanilla_noise;
 pub use biome_colors::{biome_name, biome_rgb, is_water_biome};
 pub use climate::{BiomeSample, WorldBiomeGenerator};
 pub use seed::{WorldSeed, splitmix64};
-pub use structures::{StructureKind, StructurePin, find_structures_in_bounds};
+pub use structures::{
+    ALL_STRUCTURES_MASK, StructureKind, StructurePin, find_nearest_structure,
+    find_structures_in_bounds,
+};
 pub use tiles::{
     DEFAULT_MAX_CACHED_TILES, MAX_ZOOM_LEVEL, MapTile, TILE_SIZE, TileCache, TileKey,
     generate_tile, sample_tiles_with_fallback, select_zoom_level,

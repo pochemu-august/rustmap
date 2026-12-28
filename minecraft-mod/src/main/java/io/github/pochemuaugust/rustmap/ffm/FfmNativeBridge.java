@@ -127,6 +127,7 @@ public final class FfmNativeBridge implements NativeBridge {
     private final MethodHandle fnSetWorldSeed;
     private final MethodHandle fnSampleBiomeName;
     private final MethodHandle fnFindStructures;
+    private final MethodHandle fnFindNearestStructure;
     private final MethodHandle fnRender2dMap;
     private final MethodHandle fnContextDescribe;
     private final MethodHandle fnBytesPtr;
@@ -208,8 +209,21 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
                             ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS
+                    ));
+            this.fnFindNearestStructure = downcall(linker, lookup, "rm_find_nearest_structure",
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS
                     ));
             this.fnRender2dMap = downcall(linker, lookup, "rm_render_2d_map",
@@ -402,11 +416,12 @@ public final class FfmNativeBridge implements NativeBridge {
             int maxBlockX,
             int minBlockZ,
             int maxBlockZ,
+            int enabledMask,
             int maxResults
     ) {
         ensureOpen();
-        int cap = Math.max(0, Math.min(maxResults, 512));
-        if (cap == 0) {
+        int cap = Math.max(0, Math.min(maxResults, 1024));
+        if (cap == 0 || enabledMask == 0) {
             return List.of();
         }
         try (Arena callArena = Arena.ofConfined()) {
@@ -418,6 +433,7 @@ public final class FfmNativeBridge implements NativeBridge {
                     maxBlockX,
                     minBlockZ,
                     maxBlockZ,
+                    enabledMask,
                     buf,
                     cap,
                     this.outU32
@@ -440,6 +456,49 @@ public final class FfmNativeBridge implements NativeBridge {
             throw e;
         } catch (Throwable t) {
             throw new NativeBridgeException("rm_find_structures invocation failed", t);
+        }
+    }
+
+    @Override
+    public Optional<StructurePin> findNearestStructure(
+            int dimensionId,
+            int centerX,
+            int centerZ,
+            int enabledMask,
+            int maxRadiusBlocks
+    ) {
+        ensureOpen();
+        if (enabledMask == 0 || maxRadiusBlocks <= 0) {
+            return Optional.empty();
+        }
+        try (Arena callArena = Arena.ofConfined()) {
+            MemorySegment pinSeg = callArena.allocate(STRUCTURE_PIN_LAYOUT);
+            MemorySegment foundSeg = callArena.allocate(ValueLayout.JAVA_BYTE);
+            int status = (int) this.fnFindNearestStructure.invokeExact(
+                    this.context,
+                    dimensionId,
+                    centerX,
+                    centerZ,
+                    enabledMask,
+                    maxRadiusBlocks,
+                    pinSeg,
+                    foundSeg
+            );
+            if (status != STATUS_OK) {
+                throw statusException("rm_find_nearest_structure", status);
+            }
+            if (foundSeg.get(ValueLayout.JAVA_BYTE, 0L) == 0) {
+                return Optional.empty();
+            }
+            return Optional.of(new StructurePin(
+                    pinSeg.get(ValueLayout.JAVA_INT, OFF_SP_X),
+                    pinSeg.get(ValueLayout.JAVA_INT, OFF_SP_Z),
+                    pinSeg.get(ValueLayout.JAVA_INT, OFF_SP_KIND)
+            ));
+        } catch (NativeBridgeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new NativeBridgeException("rm_find_nearest_structure invocation failed", t);
         }
     }
 

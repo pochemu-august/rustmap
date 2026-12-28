@@ -20,12 +20,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use map_core::{ChunkPos, Dimension, PlayerState, PlayerSummary, WorldCache, decode_chunk_batch};
 use map_gen::{
     DEFAULT_MAX_CACHED_TILES, TILE_SIZE, TileCache, TileKey, WorldBiomeGenerator, biome_name,
-    find_structures_in_bounds, sample_tiles_with_fallback, select_zoom_level,
+    find_nearest_structure, find_structures_in_bounds, sample_tiles_with_fallback,
+    select_zoom_level,
 };
 use rayon::prelude::*;
 
 /// Current C-ABI contract version.
-pub const RM_ABI_VERSION: u32 = 7;
+pub const RM_ABI_VERSION: u32 = 8;
 
 /// Default maximum explored real chunks retained in native RAM.
 pub const DEFAULT_WORLD_CACHE_CHUNKS: usize = 8192;
@@ -357,8 +358,8 @@ pub unsafe extern "C" fn rm_sample_biome_name(
     })
 }
 
-/// Finds vanilla structure placements inside `[min_x..=max_x, min_z..=max_z]` and copies up to
-/// `capacity` pins into `out_pins`, writing the count to `out_written`.
+/// Finds vanilla structure placements matching `enabled_mask` inside `[min_x..=max_x,
+/// min_z..=max_z]` and copies up to `capacity` pins into `out_pins`.
 ///
 /// # Safety
 ///
@@ -373,6 +374,7 @@ pub unsafe extern "C" fn rm_find_structures(
     max_x: i32,
     min_z: i32,
     max_z: i32,
+    enabled_mask: u32,
     out_pins: *mut RmStructurePin,
     capacity: u32,
     out_written: *mut u32,
@@ -397,7 +399,16 @@ pub unsafe extern "C" fn rm_find_structures(
             return RmStatus::Ok;
         };
 
-        let pins = find_structures_in_bounds(biome_gen, dimension, min_x, max_x, min_z, max_z, cap);
+        let pins = find_structures_in_bounds(
+            biome_gen,
+            dimension,
+            min_x,
+            max_x,
+            min_z,
+            max_z,
+            enabled_mask,
+            cap,
+        );
         let written = u32::try_from(pins.len()).unwrap_or(u32::MAX);
         for (i, pin) in pins.iter().enumerate() {
             let raw = RmStructurePin {
@@ -411,6 +422,67 @@ pub unsafe extern "C" fn rm_find_structures(
         if !out_written.is_null() {
             // SAFETY: non-null writable pointer.
             unsafe { out_written.write_unaligned(written) };
+        }
+        RmStatus::Ok
+    });
+    status as i32
+}
+
+/// Finds the nearest structure matching `enabled_mask` within `max_radius` blocks of
+/// `(center_x, center_z)`. Sets `*out_found = 1` and writes `*out_pin` if found, else `0`.
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context not mutated concurrently.
+/// `out_pin` and `out_found` must be non-null writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_find_nearest_structure(
+    ctx: *const RmContext,
+    dimension: i32,
+    center_x: i32,
+    center_z: i32,
+    enabled_mask: u32,
+    max_radius: i32,
+    out_pin: *mut RmStructurePin,
+    out_found: *mut u8,
+) -> i32 {
+    let status = guard(RmStatus::Panic, || {
+        // SAFETY: shared context pointer per contract.
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return RmStatus::NullPointer;
+        };
+        if out_pin.is_null() || out_found.is_null() {
+            return RmStatus::NullPointer;
+        }
+        let Some(dimension) = Dimension::from_id(dimension) else {
+            return RmStatus::UnknownDimension;
+        };
+        let Some(biome_gen) = ctx.biome_gen.as_ref() else {
+            // SAFETY: non-null writable pointer.
+            unsafe { out_found.write_unaligned(0) };
+            return RmStatus::Ok;
+        };
+        if let Some(pin) = find_nearest_structure(
+            biome_gen,
+            dimension,
+            center_x,
+            center_z,
+            enabled_mask,
+            max_radius,
+        ) {
+            let raw = RmStructurePin {
+                block_x: pin.block_x,
+                block_z: pin.block_z,
+                kind: u32::from(pin.kind as u8),
+            };
+            // SAFETY: non-null writable pointers.
+            unsafe {
+                out_pin.write_unaligned(raw);
+                out_found.write_unaligned(1);
+            }
+        } else {
+            // SAFETY: non-null writable pointer.
+            unsafe { out_found.write_unaligned(0) };
         }
         RmStatus::Ok
     });
@@ -818,7 +890,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_struct_layouts_are_pinned() {
-        assert_eq!(rm_abi_version(), 7);
+        assert_eq!(rm_abi_version(), 8);
         assert_eq!(size_of::<RmPlayerInfo>(), 56);
         assert_eq!(align_of::<RmPlayerInfo>(), 4);
         assert_eq!(size_of::<RmCacheStats>(), 48);
