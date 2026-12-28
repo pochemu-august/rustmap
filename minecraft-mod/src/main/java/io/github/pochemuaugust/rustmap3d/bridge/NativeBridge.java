@@ -1,18 +1,14 @@
 package io.github.pochemuaugust.rustmap3d.bridge;
 
 import java.nio.ByteBuffer;
-import java.util.List;
 import java.util.Optional;
 
 /**
- * Java 25+ interface over the Rust C-ABI core ({@code map-ffi}).
- *
- * <p>Instances own a single native {@code Rm3dContext} and are not thread-safe; callers must
- * synchronize external access or confine an instance to one thread (e.g. the client/render thread).
+ * Java 25+ interface over the Rust 2D seed-map C-ABI v5 core ({@code map-ffi}).
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm3d_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 4;
+    int EXPECTED_ABI_VERSION = 5;
 
     /** Returned by {@link #dimensionFromKey(String)} for an unrecognised registry key. */
     int DIMENSION_UNKNOWN = -1;
@@ -35,29 +31,21 @@ public interface NativeBridge extends AutoCloseable {
     PlayerInfo updatePlayer(double x, double y, double z, float yaw, float pitch, int dimensionId);
 
     /**
-     * Configures (or clears when {@code hasSeed == false}) the 64-bit world seed used for
-     * speculative terrain generation. Changing the seed clears existing speculative chunks.
+     * Configures (or clears when {@code hasSeed == false}) the 64-bit world seed used for exact
+     * vanilla Minecraft 26.4.1 biome generation. Changing the seed clears cached 2D tiles.
      */
     void setWorldSeed(boolean hasSeed, long seed);
 
     /**
-     * Sets the speculative generation radius in chunks around the player/camera center
-     * (clamped in native code to {@code 0..160}).
+     * Samples the exact vanilla biome path (e.g. {@code "cherry_grove"}, {@code "plains"}) at
+     * {@code (dimensionId, blockX, blockZ)}, or {@link Optional#empty()} if no seed is set.
      */
-    void setSpeculativeRadius(int radiusChunks);
+    Optional<String> sampleBiomeName(int dimensionId, int blockX, int blockZ);
 
     /**
-     * Generates up to {@code maxNewChunks} missing speculative chunks in expanding rings around
-     * {@code (centerChunkX, centerChunkZ)} in parallel via {@code rayon}.
-     *
-     * @return number of newly generated speculative chunks
-     */
-    int updateSpeculative(int dimensionId, int centerChunkX, int centerChunkZ, int maxNewChunks);
-
-    /**
-     * Renders a top-down 2D RGBA8 map image directly into {@code outRgba} (must be a direct
-     * {@link ByteBuffer} with capacity at least {@code width * height * 4} bytes) in parallel via
-     * {@code rayon}, overlaying real explored chunks seamlessly over speculative terrain.
+     * Renders the infinite tiled 2D map ({@code ±30,000,000}) directly into {@code outRgba}
+     * (must be a direct {@link ByteBuffer} of at least {@code width * height * 4} bytes) in
+     * parallel via {@code rayon}, optionally overlaying explored real chunks.
      */
     void render2dMap(
             int dimensionId,
@@ -66,6 +54,7 @@ public interface NativeBridge extends AutoCloseable {
             float blocksPerPixel,
             int width,
             int height,
+            boolean showRealChunks,
             ByteBuffer outRgba
     );
 
@@ -75,58 +64,19 @@ public interface NativeBridge extends AutoCloseable {
      */
     int ingestChunks(byte[] batchPacket);
 
-    /**
-     * Removes a single real chunk from the native cache if present and invalidates its cardinal
-     * neighbours' cached meshes.
-     */
+    /** Removes a single real chunk from the native cache if present. */
     void removeChunk(int dimensionId, int chunkX, int chunkZ);
 
-    /**
-     * Lists all chunks currently resident in the native cache (real + speculative) for
-     * {@code dimensionId} together with their monotonic {@code meshEpoch}.
-     */
-    List<ResidentChunkMeta> listResidentChunks(int dimensionId);
-
-    /**
-     * Zero-copy GPU upload path: builds (or hits cached) 3D surface mesh for
-     * {@code (dimensionId, chunkX, chunkZ)} at {@code lod} ({@code 0..4}), passes direct native
-     * {@link ByteBuffer} views to {@code uploader}, and releases the native mesh handle immediately.
-     *
-     * @return {@code true} if the chunk exists in cache and {@code uploader} was invoked,
-     *         {@code false} if the chunk is not cached
-     */
-    boolean uploadChunkMesh(
-            int dimensionId,
-            int chunkX,
-            int chunkZ,
-            int lod,
-            NativeMeshUploader uploader
-    );
-
-    /**
-     * Zero-copy GPU upload path for the static 3D directional player marker mesh.
-     */
-    void uploadPlayerMarkerMesh(NativeMeshUploader uploader);
-
-    /**
-     * Builds (or retrieves from the native mesh cache) the 3D surface mesh copied into Java arrays
-     * (convenience method for diagnostics and unit tests).
-     */
-    Optional<MeshPayload> buildChunkMesh(int dimensionId, int chunkX, int chunkZ, int lod);
-
-    /** Queries current chunk, speculative, and mesh cache counters from the native context. */
+    /** Queries current explored-chunk and 2D-tile cache statistics. */
     CacheStats cacheStats();
 
-    /** Drops all cached real/speculative chunks and meshes in the native context. */
+    /** Drops all cached real chunks and 2D biome tiles in the native context. */
     void clearCache();
 
-    /**
-     * Requests a formatted UTF-8 summary of the last {@link #updatePlayer} call from Rust,
-     * exercising paired native buffer allocation and deallocation.
-     */
+    /** Requests a formatted UTF-8 summary of the last {@link #updatePlayer} call from Rust. */
     Optional<String> describeContext();
 
-    /** Releases the native {@code Rm3dContext} and unloads the library arena if owned. */
+    /** Releases the native {@code Rm3dContext} and per-instance scratch arena. */
     @Override
     void close();
 }

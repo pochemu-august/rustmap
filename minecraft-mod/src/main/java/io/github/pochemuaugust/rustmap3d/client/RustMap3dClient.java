@@ -4,9 +4,8 @@ import com.mojang.blaze3d.platform.InputConstants;
 import io.github.pochemuaugust.rustmap3d.bridge.NativeBridge;
 import io.github.pochemuaugust.rustmap3d.bridge.NativeBridgeException;
 import io.github.pochemuaugust.rustmap3d.bridge.NativeLibraryLoader;
+import io.github.pochemuaugust.rustmap3d.client.render.Map2dCamera;
 import io.github.pochemuaugust.rustmap3d.client.render.Map2dRenderer;
-import io.github.pochemuaugust.rustmap3d.client.render.Map3dRenderer;
-import io.github.pochemuaugust.rustmap3d.client.render.MapCamera;
 import java.util.OptionalLong;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.api.EnvType;
@@ -27,31 +26,22 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Client entrypoint for RustMap3D (Minecraft 26.4.1 / Fabric / RenderPearl Vulkan+OpenGL).
- *
- * <p>Manages the native FFM lifecycle, hooks {@link ClientChunkEvents} into the tick-budgeted
- * {@link LoadedChunkExtractor}, auto-detects singleplayer world seeds for large-radius speculative
- * terrain generation, opens the fullscreen 2D/3D {@link WorldMap3dScreen} on {@code M}, and
- * guarantees complete GPU + native memory cleanup on world disconnect and client shutdown.
+ * Client entrypoint for the RustMap 2D Seed Atlas (Minecraft 26.4.1 / Fabric / Vulkan &amp; OpenGL).
  */
 @Environment(EnvType.CLIENT)
 public final class RustMap3dClient implements ClientModInitializer {
     public static final String MOD_ID = "rustmap3d";
     private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
-    private static final int DEFAULT_SPECULATIVE_RADIUS = 64;
-    private static final int BACKGROUND_SPECULATIVE_BUDGET = 32;
 
     private final LoadedChunkExtractor chunkExtractor = new LoadedChunkExtractor();
-    private final MapCamera mapCamera = new MapCamera();
+    private final Map2dCamera mapCamera = new Map2dCamera();
     private final Map2dRenderer map2dRenderer = new Map2dRenderer();
-    private final Map3dRenderer map3dRenderer = new Map3dRenderer();
 
     private KeyMapping openMapKey;
     private NativeBridge bridge;
     private String disabledReason;
 
-    private boolean mode2d = true;
-    private int speculativeRadius = DEFAULT_SPECULATIVE_RADIUS;
+    private boolean showRealChunks = true;
     private OptionalLong activeSeed = OptionalLong.empty();
     private boolean seedSyncedForCurrentWorld;
 
@@ -87,15 +77,14 @@ public final class RustMap3dClient implements ClientModInitializer {
     private void initNativeBridge() {
         try {
             this.bridge = NativeLibraryLoader.loadBundled();
-            this.bridge.setSpeculativeRadius(this.speculativeRadius);
             LOGGER.info(
-                    "Loaded RustMap3D native core (ABI v{}, live objects={})",
+                    "Loaded RustMap 2D Atlas native core (ABI v{}, live objects={})",
                     this.bridge.abiVersion(),
                     this.bridge.liveObjects()
             );
         } catch (NativeBridgeException e) {
             this.disabledReason = e.getMessage();
-            LOGGER.error("Failed to initialize RustMap3D native core", e);
+            LOGGER.error("Failed to initialize RustMap native core", e);
         }
     }
 
@@ -109,14 +98,8 @@ public final class RustMap3dClient implements ClientModInitializer {
             int playerChunkZ = ((int) Math.floor(player.getZ())) >> 4;
             try {
                 this.chunkExtractor.tick(client, level, this.bridge, playerChunkX, playerChunkZ);
-                if (this.activeSeed.isPresent() && !(client.gui.screen() instanceof WorldMap3dScreen)) {
-                    int dimId = LoadedChunkExtractor.resolveDimensionId(
-                            this.bridge, level.dimension().identifier().toString());
-                    this.bridge.updateSpeculative(
-                            dimId, playerChunkX, playerChunkZ, BACKGROUND_SPECULATIVE_BUDGET);
-                }
             } catch (NativeBridgeException e) {
-                LOGGER.warn("Background map tick failed", e);
+                LOGGER.warn("Background chunk extraction tick failed", e);
             }
         }
 
@@ -135,9 +118,7 @@ public final class RustMap3dClient implements ClientModInitializer {
             long seed = server.overworld().getSeed();
             this.activeSeed = OptionalLong.of(seed);
             this.bridge.setWorldSeed(true, seed);
-            this.bridge.setSpeculativeRadius(this.speculativeRadius);
-            LOGGER.info("Detected singleplayer world seed {} (speculative radius={} chunks)",
-                    seed, this.speculativeRadius);
+            LOGGER.info("Detected singleplayer world seed {} for infinite 2D biome atlas", seed);
         }
     }
 
@@ -163,26 +144,22 @@ public final class RustMap3dClient implements ClientModInitializer {
         }
 
         syncSingleplayerSeedIfNeeded(client);
-        this.mapCamera.centerOn(player.getX(), player.getY(), player.getZ());
+        this.mapCamera.centerOn(player.getX(), player.getZ());
         client.gui.setScreen(new WorldMap3dScreen(
                 this.bridge,
                 this.map2dRenderer,
-                this.map3dRenderer,
                 this.mapCamera,
                 this.chunkExtractor,
                 this.openMapKey,
-                this.mode2d,
-                this.speculativeRadius,
+                this.showRealChunks,
                 this.activeSeed,
-                m -> this.mode2d = m,
-                r -> this.speculativeRadius = r,
+                v -> this.showRealChunks = v,
                 s -> this.activeSeed = s
         ));
     }
 
     private void resetWorldState() {
         this.chunkExtractor.reset();
-        this.map3dRenderer.releaseWorldVram();
         this.seedSyncedForCurrentWorld = false;
         this.activeSeed = OptionalLong.empty();
         if (this.bridge != null) {
@@ -198,11 +175,10 @@ public final class RustMap3dClient implements ClientModInitializer {
     private void shutdownAll() {
         this.chunkExtractor.reset();
         this.map2dRenderer.close();
-        this.map3dRenderer.close();
         if (this.bridge != null) {
             try {
                 this.bridge.close();
-                LOGGER.info("Closed RustMap3D native core cleanly.");
+                LOGGER.info("Closed RustMap native core cleanly.");
             } finally {
                 this.bridge = null;
             }

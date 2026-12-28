@@ -1,17 +1,15 @@
 package io.github.pochemuaugust.rustmap3d.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import com.mojang.blaze3d.platform.Window;
 import io.github.pochemuaugust.rustmap3d.bridge.CacheStats;
 import io.github.pochemuaugust.rustmap3d.bridge.NativeBridge;
 import io.github.pochemuaugust.rustmap3d.bridge.PlayerInfo;
+import io.github.pochemuaugust.rustmap3d.client.render.Map2dCamera;
 import io.github.pochemuaugust.rustmap3d.client.render.Map2dRenderer;
-import io.github.pochemuaugust.rustmap3d.client.render.Map3dRenderer;
-import io.github.pochemuaugust.rustmap3d.client.render.MapCamera;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.Consumer;
-import java.util.function.IntConsumer;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.KeyMapping;
@@ -29,76 +27,58 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Fullscreen interactive 2D / 3D world map overlay (opened and closed via {@code M}).
+ * Fullscreen infinite 2D Seed Map Atlas ({@code ±30,000,000}) with explored-chunk overlay.
  *
  * <ul>
- *   <li><b>2D / 3D button (or {@code V}):</b> Switches seamlessly between fast top-down 2D seed
- *       overview and full 3D perspective terrain with LOD.</li>
- *   <li><b>Radius button:</b> Cycles speculative generation radius ({@code 32 / 64 / 96 / 128}
- *       chunks).</li>
- *   <li><b>Seed input + Apply:</b> Pre-filled automatically in singleplayer; editable on
- *       multiplayer servers (accepts 64-bit integer or Java string hash).</li>
- *   <li><b>Left drag:</b> Pan in 2D mode, orbit in 3D mode. <b>Right/Middle drag / WASD:</b> Pan.</li>
- *   <li><b>Scroll / Q / E / + / -:</b> Zoom. <b>R / Space / Home:</b> Center on player.</li>
+ *   <li><b>Drag / WASD / Arrows:</b> Pan anywhere up to {@code ±30,000,000} blocks.</li>
+ *   <li><b>Scroll / Q / E / + / -:</b> Zoom from individual blocks out to continental view.</li>
+ *   <li><b>Real Chunks button (or {@code C}):</b> Toggle explored chunk overlay over seed biomes.</li>
+ *   <li><b>Seed input + Apply:</b> Auto-filled in singleplayer; editable on multiplayer servers.</li>
+ *   <li><b>R / Space / Home:</b> Center on player ({@code R} also resets zoom).</li>
  * </ul>
  */
 @Environment(EnvType.CLIENT)
 public final class WorldMap3dScreen extends Screen {
     private static final Logger LOGGER = LoggerFactory.getLogger(RustMap3dClient.MOD_ID);
-    private static final double ORBIT_SENSITIVITY_DEG_PER_PX = 0.42;
-    private static final double KEY_PAN_BLOCKS_PER_SEC_FACTOR = 1.15;
-    private static final double KEY_ZOOM_PER_SEC = 2.4;
-    private static final int[] RADIUS_PRESETS = {32, 64, 96, 128};
-    private static final int SPECULATIVE_CHUNKS_PER_FRAME_2D = 256;
-    private static final int SPECULATIVE_CHUNKS_PER_FRAME_3D = 96;
+    private static final double KEY_PAN_PIXELS_PER_SEC = 420.0;
+    private static final double KEY_ZOOM_PER_SEC = 2.6;
 
     private final NativeBridge bridge;
     private final Map2dRenderer map2dRenderer;
-    private final Map3dRenderer map3dRenderer;
-    private final MapCamera camera;
+    private final Map2dCamera camera;
     private final LoadedChunkExtractor extractor;
     private final KeyMapping toggleMapKey;
-    private final Consumer<Boolean> onModeChanged;
-    private final IntConsumer onRadiusChanged;
+    private final Consumer<Boolean> onShowRealChanged;
     private final Consumer<OptionalLong> onSeedChanged;
 
-    private boolean mode2d;
-    private int speculativeRadius;
+    private boolean showRealChunks;
     private OptionalLong activeSeed;
-    private double lastGuiBlocksPerPixel = 1.0;
     private long lastFrameNanos;
     private String lastRenderErrorKey = "";
 
-    private Button modeButton;
-    private Button radiusButton;
+    private Button realChunksButton;
     private EditBox seedBox;
 
     public WorldMap3dScreen(
             NativeBridge bridge,
             Map2dRenderer map2dRenderer,
-            Map3dRenderer map3dRenderer,
-            MapCamera camera,
+            Map2dCamera camera,
             LoadedChunkExtractor extractor,
             KeyMapping toggleMapKey,
-            boolean initialMode2d,
-            int initialRadius,
+            boolean initialShowRealChunks,
             OptionalLong initialSeed,
-            Consumer<Boolean> onModeChanged,
-            IntConsumer onRadiusChanged,
+            Consumer<Boolean> onShowRealChanged,
             Consumer<OptionalLong> onSeedChanged
     ) {
         super(Component.translatable("screen.rustmap3d.title"));
         this.bridge = bridge;
         this.map2dRenderer = map2dRenderer;
-        this.map3dRenderer = map3dRenderer;
         this.camera = camera;
         this.extractor = extractor;
         this.toggleMapKey = toggleMapKey;
-        this.mode2d = initialMode2d;
-        this.speculativeRadius = initialRadius;
+        this.showRealChunks = initialShowRealChunks;
         this.activeSeed = initialSeed;
-        this.onModeChanged = onModeChanged;
-        this.onRadiusChanged = onRadiusChanged;
+        this.onShowRealChanged = onShowRealChanged;
         this.onSeedChanged = onSeedChanged;
     }
 
@@ -110,25 +90,18 @@ public final class WorldMap3dScreen extends Screen {
         int y = 32;
         int x = 10;
 
-        this.modeButton = addRenderableWidget(
-                Button.builder(modeButtonLabel(), btn -> toggleViewMode())
-                        .bounds(x, y, 76, 20)
+        this.realChunksButton = addRenderableWidget(
+                Button.builder(realChunksButtonLabel(), btn -> toggleRealChunks())
+                        .bounds(x, y, 114, 20)
                         .build()
         );
-        x += 80;
-
-        this.radiusButton = addRenderableWidget(
-                Button.builder(radiusButtonLabel(), btn -> cycleSpeculativeRadius())
-                        .bounds(x, y, 92, 20)
-                        .build()
-        );
-        x += 96;
+        x += 118;
 
         this.seedBox = new EditBox(
                 this.font,
                 x,
                 y + 1,
-                148,
+                156,
                 18,
                 Component.translatable("screen.rustmap3d.seed_hint")
         );
@@ -138,7 +111,7 @@ public final class WorldMap3dScreen extends Screen {
             this.seedBox.setValue(Long.toString(this.activeSeed.getAsLong()));
         }
         addRenderableWidget(this.seedBox);
-        x += 152;
+        x += 160;
 
         addRenderableWidget(
                 Button.builder(Component.translatable("screen.rustmap3d.apply_seed"), btn -> applySeedFromBox())
@@ -185,77 +158,46 @@ public final class WorldMap3dScreen extends Screen {
         float pPitch = player.getXRot();
         PlayerInfo playerInfo = this.bridge.updatePlayer(px, py, pz, pYaw, pPitch, dimId);
 
-        // Incrementally fill speculative terrain around the current camera focus.
-        int camChunkX = ((int) Math.floor(this.camera.targetX())) >> 4;
-        int camChunkZ = ((int) Math.floor(this.camera.targetZ())) >> 4;
-        int specBudget = this.mode2d ? SPECULATIVE_CHUNKS_PER_FRAME_2D : SPECULATIVE_CHUNKS_PER_FRAME_3D;
-        this.bridge.updateSpeculative(dimId, camChunkX, camChunkZ, specBudget);
-
-        // 1. Render either 2D top-down map or 3D RenderPearl scene onto the GUI.
+        // 1. Render infinite 2D biome atlas + explored chunk overlay + rotated vector player arrow.
         try {
-            if (this.mode2d) {
-                this.lastGuiBlocksPerPixel = this.map2dRenderer.render2d(
-                        guiGraphics,
-                        this.bridge,
-                        this.camera,
-                        dimId,
-                        this.width,
-                        this.height
-                );
-                draw2dPlayerMarker(guiGraphics, px, pz, pYaw);
-            } else {
-                Window window = mc.getWindow();
-                this.map3dRenderer.renderScene(
-                        guiGraphics,
-                        this.bridge,
-                        this.camera,
-                        dimId,
-                        px,
-                        py,
-                        pz,
-                        pYaw,
-                        this.width,
-                        this.height,
-                        window.getWidth(),
-                        window.getHeight()
-                );
-            }
+            this.map2dRenderer.render2d(
+                    guiGraphics,
+                    this.bridge,
+                    this.camera,
+                    dimId,
+                    this.showRealChunks,
+                    px,
+                    pz,
+                    pYaw,
+                    this.width,
+                    this.height
+            );
             this.lastRenderErrorKey = "";
         } catch (Throwable t) {
-            String errKey = this.mode2d + ":" + t.getClass().getName() + ":" + t.getMessage();
+            String errKey = t.getClass().getName() + ":" + t.getMessage();
             if (!errKey.equals(this.lastRenderErrorKey)) {
                 this.lastRenderErrorKey = errKey;
-                LOGGER.error("RustMap3D render failed (mode2d={})", this.mode2d, t);
+                LOGGER.error("RustMap 2D atlas render failed", t);
             }
         }
 
-        // 2. Render HUD bars and interactive widgets (Mode / Radius / Seed).
-        renderHudOverlay(guiGraphics, dimKey, playerInfo);
+        // 2. Render HUD bars (including cursor world coordinates + vanilla biome under mouse) & widgets.
+        int cursorBlockX = this.camera.screenToBlockX(guiGraphics.mouseX(), this.width);
+        int cursorBlockZ = this.camera.screenToBlockZ(guiGraphics.mouseY(), this.height);
+        Optional<String> cursorBiome = this.bridge.sampleBiomeName(dimId, cursorBlockX, cursorBlockZ);
+
+        renderHudOverlay(guiGraphics, dimKey, playerInfo, cursorBlockX, cursorBlockZ, cursorBiome);
         super.extractRenderState(guiGraphics);
     }
 
-    private void draw2dPlayerMarker(GuiGraphicsExtractor guiGraphics, double px, double pz, float yawDeg) {
-        double bpp = Math.max(1.0e-4, this.lastGuiBlocksPerPixel);
-        int sx = (int) Math.round(this.width * 0.5 + (px - this.camera.targetX()) / bpp);
-        int sz = (int) Math.round(this.height * 0.5 + (pz - this.camera.targetZ()) / bpp);
-        if (sx < -16 || sx > this.width + 16 || sz < -16 || sz > this.height + 16) {
-            return;
-        }
-
-        // Facing arrow tip (Minecraft yaw=0 faces +Z South, yaw=90 faces -X West).
-        double rad = Math.toRadians(yawDeg);
-        double dirX = -Math.sin(rad);
-        double dirZ = Math.cos(rad);
-        int tipX = (int) Math.round(sx + dirX * 9.0);
-        int tipZ = (int) Math.round(sz + dirZ * 9.0);
-
-        // Outer dark halo + bright cyan-white core + amber nose indicator.
-        guiGraphics.fill(sx - 4, sz - 4, sx + 5, sz + 5, 0xFF0A101C);
-        guiGraphics.fill(sx - 3, sz - 3, sx + 4, sz + 4, 0xFF38E8FF);
-        guiGraphics.fill(tipX - 2, tipZ - 2, tipX + 3, tipZ + 3, 0xFFFFB830);
-    }
-
-    private void renderHudOverlay(GuiGraphicsExtractor guiGraphics, String dimKey, PlayerInfo info) {
+    private void renderHudOverlay(
+            GuiGraphicsExtractor guiGraphics,
+            String dimKey,
+            PlayerInfo info,
+            int cursorX,
+            int cursorZ,
+            Optional<String> cursorBiome
+    ) {
         CacheStats stats = this.bridge.cacheStats();
         int pending = this.extractor.pendingCount();
 
@@ -263,44 +205,40 @@ public final class WorldMap3dScreen extends Screen {
         guiGraphics.fill(0, 0, this.width, 28, 0xCC080C14);
         String topLeft = String.format(
                 Locale.ROOT,
-                "RustMap3D [%s | %s]  XYZ: %d, %d, %d  Chunk: (%d, %d)  Facing: %s",
-                this.mode2d ? "2D" : "3D",
+                "RustMap Atlas [%s]  Player: %d, %d, %d  Facing: %s",
                 dimKey,
                 info.blockX(),
                 info.blockY(),
                 info.blockZ(),
-                info.chunkX(),
-                info.chunkZ(),
                 info.facingName()
         );
-        String topRight;
-        if (this.mode2d) {
-            topRight = String.format(
-                    Locale.ROOT,
-                    "Real: %d (+%d q) | Seed: %d (r=%d) | Scale: %.2f b/px",
-                    stats.cachedChunks(),
-                    pending,
-                    stats.speculativeChunks(),
-                    this.speculativeRadius,
-                    this.lastGuiBlocksPerPixel
-            );
-        } else {
-            topRight = String.format(
-                    Locale.ROOT,
-                    "VRAM: %d | Real: %d | Seed: %d | Tris: %,d | Zoom: %.0fm",
-                    this.map3dRenderer.drawableChunkCount(),
-                    stats.cachedChunks(),
-                    stats.speculativeChunks(),
-                    this.map3dRenderer.totalTriangles(),
-                    this.camera.distance()
-            );
-        }
+        String topRight = String.format(
+                Locale.ROOT,
+                "Explored: %d (+%d q) | Tiles: %d | Scale: %.2f b/px",
+                stats.cachedChunks(),
+                pending,
+                stats.cachedTiles(),
+                this.camera.blocksPerPixel()
+        );
 
         guiGraphics.text(this.font, topLeft, 10, 10, 0xFFE6EEF8, true);
         int rightWidth = this.font.width(topRight);
         if (16 + this.font.width(topLeft) + rightWidth < this.width) {
             guiGraphics.text(this.font, topRight, this.width - rightWidth - 10, 10, 0xFF9AC4F8, true);
         }
+
+        // Cursor coordinates + biome pill at bottom-left above controls bar
+        String biomeDisplay = cursorBiome.map(WorldMap3dScreen::formatBiomeName).orElse("No seed");
+        String cursorText = String.format(
+                Locale.ROOT,
+                "Cursor: X %d, Z %d  |  Biome: %s",
+                cursorX,
+                cursorZ,
+                biomeDisplay
+        );
+        int cursorBoxW = this.font.width(cursorText) + 14;
+        guiGraphics.fill(8, this.height - 44, 8 + cursorBoxW, this.height - 26, 0xD80A101C);
+        guiGraphics.text(this.font, cursorText, 15, this.height - 39, 0xFFF2F6FC, true);
 
         // Bottom controls hint bar
         guiGraphics.fill(0, this.height - 22, this.width, this.height, 0xCC080C14);
@@ -309,28 +247,33 @@ public final class WorldMap3dScreen extends Screen {
         guiGraphics.text(this.font, controls, controlsX, this.height - 15, 0xFFC8D6E8, true);
     }
 
-    private void toggleViewMode() {
-        this.mode2d = !this.mode2d;
-        if (this.modeButton != null) {
-            this.modeButton.setMessage(modeButtonLabel());
+    private static String formatBiomeName(String raw) {
+        if (raw.isEmpty()) {
+            return "Unknown";
         }
-        this.onModeChanged.accept(this.mode2d);
-    }
-
-    private void cycleSpeculativeRadius() {
-        int nextIdx = 0;
-        for (int i = 0; i < RADIUS_PRESETS.length; i++) {
-            if (RADIUS_PRESETS[i] == this.speculativeRadius) {
-                nextIdx = (i + 1) % RADIUS_PRESETS.length;
-                break;
+        StringBuilder sb = new StringBuilder(raw.length());
+        boolean capNext = true;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == '_') {
+                sb.append(' ');
+                capNext = true;
+            } else if (capNext) {
+                sb.append(Character.toUpperCase(c));
+                capNext = false;
+            } else {
+                sb.append(c);
             }
         }
-        this.speculativeRadius = RADIUS_PRESETS[nextIdx];
-        this.bridge.setSpeculativeRadius(this.speculativeRadius);
-        if (this.radiusButton != null) {
-            this.radiusButton.setMessage(radiusButtonLabel());
+        return sb.toString();
+    }
+
+    private void toggleRealChunks() {
+        this.showRealChunks = !this.showRealChunks;
+        if (this.realChunksButton != null) {
+            this.realChunksButton.setMessage(realChunksButtonLabel());
         }
-        this.onRadiusChanged.accept(this.speculativeRadius);
+        this.onShowRealChanged.accept(this.showRealChunks);
     }
 
     private void applySeedFromBox() {
@@ -359,48 +302,36 @@ public final class WorldMap3dScreen extends Screen {
         }
     }
 
-    private Component modeButtonLabel() {
+    private Component realChunksButtonLabel() {
         return Component.translatable(
-                this.mode2d ? "screen.rustmap3d.mode_2d" : "screen.rustmap3d.mode_3d");
-    }
-
-    private Component radiusButtonLabel() {
-        return Component.translatable("screen.rustmap3d.radius", this.speculativeRadius);
+                this.showRealChunks ? "screen.rustmap3d.real_on" : "screen.rustmap3d.real_off");
     }
 
     private void pollContinuousKeyboardNavigation(double dt) {
         if (dt <= 0.0) {
             return;
         }
-        double speed = this.camera.distance() * KEY_PAN_BLOCKS_PER_SEC_FACTOR * dt;
-
-        double fwd = 0.0;
-        double right = 0.0;
+        double blockSpeed = KEY_PAN_PIXELS_PER_SEC * this.camera.blocksPerPixel() * dt;
+        double dx = 0.0;
+        double dz = 0.0;
         if (InputConstants.isKeyDown(InputConstants.KEY_W)
                 || InputConstants.isKeyDown(InputConstants.KEY_UP)) {
-            fwd += speed;
+            dz -= blockSpeed;
         }
         if (InputConstants.isKeyDown(InputConstants.KEY_S)
                 || InputConstants.isKeyDown(InputConstants.KEY_DOWN)) {
-            fwd -= speed;
+            dz += blockSpeed;
         }
         if (InputConstants.isKeyDown(InputConstants.KEY_D)
                 || InputConstants.isKeyDown(InputConstants.KEY_RIGHT)) {
-            right += speed;
+            dx += blockSpeed;
         }
         if (InputConstants.isKeyDown(InputConstants.KEY_A)
                 || InputConstants.isKeyDown(InputConstants.KEY_LEFT)) {
-            right -= speed;
+            dx -= blockSpeed;
         }
-        if (fwd != 0.0 || right != 0.0) {
-            if (this.mode2d) {
-                // In 2D North-up mode, W always moves North (-Z) and D always moves East (+X).
-                this.camera.pan2dScreenDrag(-right / Math.max(1.0e-4, this.lastGuiBlocksPerPixel),
-                        fwd / Math.max(1.0e-4, this.lastGuiBlocksPerPixel),
-                        Math.max(1.0e-4, this.lastGuiBlocksPerPixel));
-            } else {
-                this.camera.panHorizontal(fwd, right);
-            }
+        if (dx != 0.0 || dz != 0.0) {
+            this.camera.panBlocks(dx, dz);
         }
 
         double zoomDelta = 0.0;
@@ -422,19 +353,8 @@ public final class WorldMap3dScreen extends Screen {
         if (super.mouseDragged(event, dragX, dragY)) {
             return true;
         }
-        if (this.mode2d) {
-            if (event.isLeftMouse() || event.isRightMouse() || event.isMiddleMouse()) {
-                this.camera.pan2dScreenDrag(dragX, dragY, this.lastGuiBlocksPerPixel);
-                return true;
-            }
-            return false;
-        }
-        if (event.isLeftMouse()) {
-            this.camera.orbit(dragX * ORBIT_SENSITIVITY_DEG_PER_PX, dragY * ORBIT_SENSITIVITY_DEG_PER_PX);
-            return true;
-        }
-        if (event.isRightMouse() || event.isMiddleMouse()) {
-            this.camera.panScreenDrag(dragX, dragY, this.height);
+        if (event.isLeftMouse() || event.isRightMouse() || event.isMiddleMouse()) {
+            this.camera.panScreenDrag(dragX, dragY);
             return true;
         }
         return false;
@@ -469,8 +389,8 @@ public final class WorldMap3dScreen extends Screen {
             return true;
         }
         int key = event.key();
-        if (key == InputConstants.KEY_V) {
-            toggleViewMode();
+        if (key == InputConstants.KEY_C) {
+            toggleRealChunks();
             return true;
         }
         if (key == InputConstants.KEY_R
@@ -478,9 +398,9 @@ public final class WorldMap3dScreen extends Screen {
                 || key == InputConstants.KEY_HOME) {
             if (this.minecraft != null && this.minecraft.player != null) {
                 LocalPlayer p = this.minecraft.player;
-                this.camera.centerOn(p.getX(), p.getY(), p.getZ());
+                this.camera.centerOn(p.getX(), p.getZ());
                 if (key == InputConstants.KEY_R) {
-                    this.camera.resetOrientation();
+                    this.camera.resetZoom();
                 }
             }
             return true;
