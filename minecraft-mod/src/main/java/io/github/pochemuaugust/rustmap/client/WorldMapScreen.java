@@ -9,6 +9,7 @@ import io.github.pochemuaugust.rustmap.client.RustMapClient.DeathPoint;
 import io.github.pochemuaugust.rustmap.client.render.Map2dCamera;
 import io.github.pochemuaugust.rustmap.client.render.Map2dRenderer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -26,8 +27,10 @@ import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -35,30 +38,35 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Fullscreen infinite 2D Seed Map Atlas with unified Dark-Glass UI, real Minecraft item icons for
- * structures/spawn/deaths, per-structure filter &amp; search drawer, and right-click teleport menu.
+ * Fullscreen infinite 2D Seed Map Atlas with unified obsidian dark UI, real Minecraft item icons,
+ * fast spatial-culled structure markers, filter &amp; search drawer, and right-click teleport menu.
  */
 @Environment(EnvType.CLIENT)
 public final class WorldMapScreen extends Screen {
     private static final Logger LOGGER = LoggerFactory.getLogger(RustMapClient.MOD_ID);
     private static final double KEY_PAN_PIXELS_PER_SEC = 440.0;
     private static final double KEY_ZOOM_PER_SEC = 2.6;
-    private static final double MAX_STRUCTURE_BPP = 42.0;
+    private static final double MAX_STRUCTURE_BPP = 48.0;
+    private static final int ICON_GRID_CELL = 18;
 
-    // Unified Dark-Glass Design Tokens
-    private static final int COL_PANEL_BG = 0xEA0D1320;
-    private static final int COL_PANEL_HEADER = 0xF2131B2E;
-    private static final int COL_BORDER = 0xFF283650;
-    private static final int COL_BORDER_ACCENT = 0xFF4DA3FF;
-    private static final int COL_BTN_BG = 0xE0131B2C;
-    private static final int COL_BTN_HOVER = 0xF01C2840;
-    private static final int COL_BTN_ACTIVE = 0xF01A3658;
-    private static final int COL_TEXT_PRIMARY = 0xFFF0F5FC;
-    private static final int COL_TEXT_SECONDARY = 0xFF94A8C4;
-    private static final int COL_DOT_ON = 0xFF4ADE80;
-    private static final int COL_DOT_OFF = 0xFF56657D;
-    private static final int COL_SPAWN_ACCENT = 0xFF4ADE80;
-    private static final int COL_DEATH_ACCENT = 0xFFEF4444;
+    // Unified Obsidian Dark Design Tokens (identical across toolbar, drawer, tooltips, and RMB menu)
+    private static final int COL_PANEL_BG = 0xEE0B0D12;
+    private static final int COL_PANEL_HEADER = 0xF412151D;
+    private static final int COL_INPUT_BG = 0xF0080A0E;
+    private static final int COL_BORDER = 0xFF232833;
+    private static final int COL_BORDER_ACTIVE = 0xFF475266;
+    private static final int COL_BTN_BG = 0xE611141B;
+    private static final int COL_BTN_HOVER = 0xF21B202A;
+    private static final int COL_BTN_ACTIVE = 0xF21E2430;
+    private static final int COL_ACCENT = 0xFFD8E0EC;
+    private static final int COL_TEXT_PRIMARY = 0xFFECEFF4;
+    private static final int COL_TEXT_SECONDARY = 0xFF8892A2;
+    private static final int COL_SWITCH_OFF = 0xFF1D222C;
+    private static final int COL_SWITCH_ON = 0xFF3E4B61;
+    private static final int COL_KNOB_OFF = 0xFF667184;
+    private static final int COL_KNOB_ON = 0xFFF1F5F9;
+    private static final int COL_SPAWN_ACCENT = 0xFF5EC28B;
+    private static final int COL_DEATH_ACCENT = 0xFFD95353;
 
     // Layout metrics
     private static final int PAD = 10;
@@ -66,13 +74,13 @@ public final class WorldMapScreen extends Screen {
     private static final int TOP_H = 22;
     private static final int DRAWER_X = PAD;
     private static final int DRAWER_Y = TOP_Y + TOP_H + 6;
-    private static final int DRAWER_W = 192;
+    private static final int DRAWER_W = 198;
     private static final int ROW_H = 20;
-    private static final int CTX_MENU_W = 138;
-    private static final int CTX_HEADER_H = 18;
+    private static final int CTX_MENU_W = 142;
+    private static final int CTX_HEADER_H = 19;
     private static final int CTX_ITEM_H = 20;
 
-    // Cached Minecraft ItemStacks for crisp map & filter icons
+    // Cached Minecraft ItemStacks for map & filter icons
     private static final ItemStack[] STRUCTURE_ICONS = {
             new ItemStack(Items.BELL),               // Village
             new ItemStack(Items.CROSSBOW),           // Pillager Outpost
@@ -95,12 +103,12 @@ public final class WorldMapScreen extends Screen {
     private final LoadedChunkExtractor extractor;
     private final KeyMapping toggleMapKey;
     private final List<DeathPoint> deathPoints;
+    private final OptionalLong activeSeed;
     private final Consumer<Boolean> onShowRealChanged;
     private final IntConsumer onStructureMaskChanged;
     private final Consumer<Boolean> onShowSpawnChanged;
     private final Consumer<Boolean> onShowDeathsChanged;
     private final Consumer<Boolean> onShowDetailsChanged;
-    private final Consumer<OptionalLong> onSeedChanged;
 
     private boolean showRealChunks;
     private int structureMask;
@@ -108,25 +116,23 @@ public final class WorldMapScreen extends Screen {
     private boolean showDeaths;
     private boolean showDetails;
     private boolean filterDrawerOpen;
-    private OptionalLong activeSeed;
     private long lastFrameNanos;
     private String lastRenderErrorKey = "";
     private String statusToast = "";
     private long statusToastUntilNanos;
 
-    // Styled EditBoxes (bordered = false, rendered inside custom dark-glass frames)
+    // Styled search EditBox inside filter drawer
     private EditBox searchBox;
-    private EditBox seedBox;
 
-    // Toolbar button bounds (computed dynamically)
+    // Toolbar & info bounds
     private int btnChunksX;
     private int btnChunksW;
     private int btnFilterX;
     private int btnFilterW;
     private int btnInfoX;
     private int btnInfoW;
-    private int btnSeedApplyX;
-    private int btnSeedApplyW;
+    private int infoPillX;
+    private int infoPillW;
     private int btnFindNearestX;
     private int btnFindNearestY;
     private int btnFindNearestW;
@@ -148,7 +154,7 @@ public final class WorldMapScreen extends Screen {
     private int ctxWorldX;
     private int ctxWorldZ;
 
-    // Cached structure pins for current viewport
+    // Padded structure viewport cache + reusable anti-overlap grid (zero per-frame allocations)
     private List<StructurePin> cachedStructures = List.of();
     private int lastStructDim = Integer.MIN_VALUE;
     private int lastStructMask = Integer.MIN_VALUE;
@@ -156,6 +162,7 @@ public final class WorldMapScreen extends Screen {
     private int lastStructMaxX = Integer.MIN_VALUE;
     private int lastStructMinZ = Integer.MIN_VALUE;
     private int lastStructMaxZ = Integer.MIN_VALUE;
+    private boolean[] occupiedIconGrid = new boolean[0];
 
     private record HoveredMarker(String title, int x, int z, int accentColor) {
     }
@@ -177,8 +184,7 @@ public final class WorldMapScreen extends Screen {
             IntConsumer onStructureMaskChanged,
             Consumer<Boolean> onShowSpawnChanged,
             Consumer<Boolean> onShowDeathsChanged,
-            Consumer<Boolean> onShowDetailsChanged,
-            Consumer<OptionalLong> onSeedChanged
+            Consumer<Boolean> onShowDetailsChanged
     ) {
         super(Component.translatable("screen.rustmap.title"));
         this.bridge = bridge;
@@ -198,7 +204,6 @@ public final class WorldMapScreen extends Screen {
         this.onShowSpawnChanged = onShowSpawnChanged;
         this.onShowDeathsChanged = onShowDeathsChanged;
         this.onShowDetailsChanged = onShowDetailsChanged;
-        this.onSeedChanged = onSeedChanged;
     }
 
     @Override
@@ -221,30 +226,13 @@ public final class WorldMapScreen extends Screen {
         this.searchBox.setHint(Component.translatable("screen.rustmap.search_hint"));
         addRenderableWidget(this.searchBox);
 
-        this.seedBox = new EditBox(
-                this.font,
-                this.btnInfoX + this.btnInfoW + 12,
-                TOP_Y + 6,
-                128,
-                14,
-                Component.translatable("screen.rustmap.seed_hint")
-        );
-        this.seedBox.setBordered(false);
-        this.seedBox.setMaxLength(32);
-        this.seedBox.setTextColor(COL_TEXT_PRIMARY);
-        this.seedBox.setHint(Component.translatable("screen.rustmap.seed_hint"));
-        if (this.activeSeed.isPresent()) {
-            this.seedBox.setValue(Long.toString(this.activeSeed.getAsLong()));
-        }
-        addRenderableWidget(this.seedBox);
-
         syncEditBoxVisibility();
     }
 
     private void computeToolbarLayout() {
         int x = PAD;
         this.btnChunksX = x;
-        this.btnChunksW = this.font.width(Component.translatable("screen.rustmap.chunks")) + 24;
+        this.btnChunksW = this.font.width(Component.translatable("screen.rustmap.chunks")) + 18;
         x += this.btnChunksW + 6;
 
         this.btnFilterX = x;
@@ -252,11 +240,7 @@ public final class WorldMapScreen extends Screen {
         x += this.btnFilterW + 6;
 
         this.btnInfoX = x;
-        this.btnInfoW = this.font.width(Component.translatable("screen.rustmap.info")) + 24;
-        x += this.btnInfoW + 6;
-
-        this.btnSeedApplyX = x + 138;
-        this.btnSeedApplyW = 34;
+        this.btnInfoW = this.font.width(Component.translatable("screen.rustmap.info")) + 18;
 
         this.btnFindNearestX = DRAWER_X + DRAWER_W - 48;
         this.btnFindNearestY = DRAWER_Y + 6;
@@ -279,12 +263,13 @@ public final class WorldMapScreen extends Screen {
                 this.searchBox.setFocused(false);
             }
         }
-        if (this.seedBox != null) {
-            this.seedBox.setVisible(this.showDetails);
-            this.seedBox.active = this.showDetails;
-            if (!this.showDetails) {
-                this.seedBox.setFocused(false);
-            }
+    }
+
+    private void playClickSound() {
+        if (this.minecraft != null) {
+            this.minecraft.getSoundManager().play(
+                    SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK)
+            );
         }
     }
 
@@ -295,7 +280,7 @@ public final class WorldMapScreen extends Screen {
 
     @Override
     public void extractBackground(GuiGraphicsExtractor guiGraphics) {
-        guiGraphics.fillGradient(0, 0, this.width, this.height, 0xF00B111E, 0xF6131D30);
+        guiGraphics.fillGradient(0, 0, this.width, this.height, 0xF2080A0F, 0xF80D1017);
     }
 
     @Override
@@ -310,8 +295,7 @@ public final class WorldMapScreen extends Screen {
             return;
         }
 
-        boolean typing = (this.searchBox != null && this.searchBox.isFocused())
-                || (this.seedBox != null && this.seedBox.isFocused());
+        boolean typing = this.searchBox != null && this.searchBox.isFocused();
         if (!typing) {
             pollContinuousKeyboardNavigation(dt);
         }
@@ -375,13 +359,12 @@ public final class WorldMapScreen extends Screen {
             }
         }
 
-        // 3. Render unified Dark-Glass toolbar, optional filter drawer, and HUD.
+        // 3. Render unified Obsidian Dark toolbar, optional filter drawer, and telemetry pill.
         renderTopToolbar(guiGraphics, dimKey, playerInfo, mouseX, mouseY);
         if (this.filterDrawerOpen) {
             renderFilterDrawer(guiGraphics, dimId, mouseX, mouseY);
         }
 
-        // Render EditBoxes on top of their dark-glass input frames.
         super.extractRenderState(guiGraphics);
 
         // 4. Bottom-left cursor coordinates + biome pill & hover tooltips.
@@ -394,12 +377,11 @@ public final class WorldMapScreen extends Screen {
             renderMarkerTooltip(guiGraphics, hovered, mouseX, mouseY);
         }
 
-        // Optional brief toast notification (e.g. "Nearest Village found").
         if (!this.statusToast.isEmpty() && now < this.statusToastUntilNanos) {
             int tw = this.font.width(this.statusToast) + 16;
             int tx = (this.width - tw) / 2;
             int ty = this.height - 34;
-            drawGlassBox(guiGraphics, tx, ty, tw, 20, COL_PANEL_BG, COL_BORDER_ACCENT);
+            drawGlassBox(guiGraphics, tx, ty, tw, 20, COL_PANEL_BG, COL_BORDER_ACTIVE);
             guiGraphics.text(this.font, this.statusToast, tx + 8, ty + 6, COL_TEXT_PRIMARY, true);
         }
 
@@ -416,24 +398,27 @@ public final class WorldMapScreen extends Screen {
             int mouseY,
             boolean pointerOverUi
     ) {
-        int minX = this.camera.screenToBlockX(0, this.width) - 128;
-        int maxX = this.camera.screenToBlockX(this.width, this.width) + 128;
-        int minZ = this.camera.screenToBlockZ(0, this.height) - 128;
-        int maxZ = this.camera.screenToBlockZ(this.height, this.height) + 128;
+        int viewMinX = this.camera.screenToBlockX(0, this.width);
+        int viewMaxX = this.camera.screenToBlockX(this.width, this.width);
+        int viewMinZ = this.camera.screenToBlockZ(0, this.height);
+        int viewMaxZ = this.camera.screenToBlockZ(this.height, this.height);
 
+        // Query a 1.9x padded viewport so panning rarely triggers FFI calls; Rust's per-region
+        // StructureCache + rayon makes cache misses sub-millisecond.
         if (dimId != this.lastStructDim
                 || this.structureMask != this.lastStructMask
-                || minX < this.lastStructMinX
-                || maxX > this.lastStructMaxX
-                || minZ < this.lastStructMinZ
-                || maxZ > this.lastStructMaxZ) {
-            int pad = 512;
+                || viewMinX < this.lastStructMinX
+                || viewMaxX > this.lastStructMaxX
+                || viewMinZ < this.lastStructMinZ
+                || viewMaxZ > this.lastStructMaxZ) {
+            int padX = Math.max(512, (int) ((viewMaxX - viewMinX) * 0.45));
+            int padZ = Math.max(512, (int) ((viewMaxZ - viewMinZ) * 0.45));
             this.lastStructDim = dimId;
             this.lastStructMask = this.structureMask;
-            this.lastStructMinX = minX - pad;
-            this.lastStructMaxX = maxX + pad;
-            this.lastStructMinZ = minZ - pad;
-            this.lastStructMaxZ = maxZ + pad;
+            this.lastStructMinX = viewMinX - padX;
+            this.lastStructMaxX = viewMaxX + padX;
+            this.lastStructMinZ = viewMinZ - padZ;
+            this.lastStructMaxZ = viewMaxZ + padZ;
             this.cachedStructures = this.bridge.findStructures(
                     dimId,
                     this.lastStructMinX,
@@ -441,8 +426,17 @@ public final class WorldMapScreen extends Screen {
                     this.lastStructMinZ,
                     this.lastStructMaxZ,
                     this.structureMask,
-                    1024
+                    768
             );
+        }
+
+        int gridCols = (this.width / ICON_GRID_CELL) + 2;
+        int gridRows = (this.height / ICON_GRID_CELL) + 2;
+        int gridSize = gridCols * gridRows;
+        if (this.occupiedIconGrid.length < gridSize) {
+            this.occupiedIconGrid = new boolean[gridSize];
+        } else {
+            Arrays.fill(this.occupiedIconGrid, 0, gridSize, false);
         }
 
         double bpp = this.camera.blocksPerPixel();
@@ -456,6 +450,16 @@ public final class WorldMapScreen extends Screen {
             if (sx < -16 || sx > this.width + 16 || sy < -16 || sy > this.height + 16) {
                 continue;
             }
+            // Spatial anti-overlap grid: prevents overlapping stacks of ItemStack renders at wide
+            // zoom levels, keeping panning silky-smooth (60-144+ FPS).
+            int gx = Math.max(0, Math.min(gridCols - 1, sx / ICON_GRID_CELL));
+            int gy = Math.max(0, Math.min(gridRows - 1, sy / ICON_GRID_CELL));
+            int cell = gy * gridCols + gx;
+            if (this.occupiedIconGrid[cell]) {
+                continue;
+            }
+            this.occupiedIconGrid[cell] = true;
+
             int kind = pin.kind();
             int accent = StructurePin.accentColor(kind);
             ItemStack icon = (kind >= 0 && kind < STRUCTURE_ICONS.length)
@@ -543,9 +547,8 @@ public final class WorldMapScreen extends Screen {
             int cy,
             int accentBorder
     ) {
-        // 16x16 dark glass badge with 1px colored border + crisp 12x12 Minecraft item icon
         guiGraphics.fill(cx - 8, cy - 8, cx + 9, cy + 9, accentBorder);
-        guiGraphics.fill(cx - 7, cy - 7, cx + 8, cy + 8, 0xEC0D1320);
+        guiGraphics.fill(cx - 7, cy - 7, cx + 8, cy + 8, 0xEE0B0D12);
         drawScaledItem(guiGraphics, icon, cx - 6, cy - 6, 0.75f);
     }
 
@@ -570,106 +573,114 @@ public final class WorldMapScreen extends Screen {
             int mouseX,
             int mouseY
     ) {
-        // 1. Chunks toggle pill
-        drawTogglePill(
+        drawToolbarTab(
                 guiGraphics,
                 this.btnChunksX,
                 TOP_Y,
                 this.btnChunksW,
                 TOP_H,
-                Component.translatable("screen.rustmap.chunks"),
+                Component.translatable("screen.rustmap.chunks").getString(),
                 this.showRealChunks,
                 isInside(mouseX, mouseY, this.btnChunksX, TOP_Y, this.btnChunksW, TOP_H)
         );
 
-        // 2. Filters drawer pill
-        boolean filterHovered = isInside(mouseX, mouseY, this.btnFilterX, TOP_Y, this.btnFilterW, TOP_H);
-        drawGlassBox(
+        drawToolbarTab(
                 guiGraphics,
                 this.btnFilterX,
                 TOP_Y,
                 this.btnFilterW,
                 TOP_H,
-                this.filterDrawerOpen ? COL_BTN_ACTIVE : (filterHovered ? COL_BTN_HOVER : COL_BTN_BG),
-                this.filterDrawerOpen ? COL_BORDER_ACCENT : COL_BORDER
-        );
-        String filterText = Component.translatable("screen.rustmap.filters").getString()
-                + (this.filterDrawerOpen ? " ▴" : " ▾");
-        guiGraphics.text(
-                this.font,
-                filterText,
-                this.btnFilterX + 8,
-                TOP_Y + 7,
-                this.filterDrawerOpen ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
-                true
+                Component.translatable("screen.rustmap.filters").getString()
+                        + (this.filterDrawerOpen ? " ▴" : " ▾"),
+                this.filterDrawerOpen,
+                isInside(mouseX, mouseY, this.btnFilterX, TOP_Y, this.btnFilterW, TOP_H)
         );
 
-        // 3. Info toggle pill
-        drawTogglePill(
+        drawToolbarTab(
                 guiGraphics,
                 this.btnInfoX,
                 TOP_Y,
                 this.btnInfoW,
                 TOP_H,
-                Component.translatable("screen.rustmap.info"),
+                Component.translatable("screen.rustmap.info").getString(),
                 this.showDetails,
                 isInside(mouseX, mouseY, this.btnInfoX, TOP_Y, this.btnInfoW, TOP_H)
         );
 
-        // 4. When Info is ON: dark-glass Seed input frame + OK button + top-right telemetry pill
+        // Top-right telemetry + read-only world seed (clickable to copy seed) when Info is ON.
+        this.infoPillW = 0;
         if (this.showDetails) {
-            int seedFrameX = this.btnInfoX + this.btnInfoW + 6;
-            boolean seedFocused = this.seedBox != null && this.seedBox.isFocused();
-            drawGlassBox(
-                    guiGraphics,
-                    seedFrameX,
-                    TOP_Y,
-                    136,
-                    TOP_H,
-                    COL_PANEL_BG,
-                    seedFocused ? COL_BORDER_ACCENT : COL_BORDER
-            );
-
-            boolean okHovered = isInside(mouseX, mouseY, this.btnSeedApplyX, TOP_Y, this.btnSeedApplyW, TOP_H);
-            drawGlassBox(
-                    guiGraphics,
-                    this.btnSeedApplyX,
-                    TOP_Y,
-                    this.btnSeedApplyW,
-                    TOP_H,
-                    okHovered ? COL_BTN_ACTIVE : COL_BTN_BG,
-                    okHovered ? COL_BORDER_ACCENT : COL_BORDER
-            );
-            Component okLabel = Component.translatable("screen.rustmap.apply_seed");
-            guiGraphics.text(
-                    this.font,
-                    okLabel,
-                    this.btnSeedApplyX + (this.btnSeedApplyW - this.font.width(okLabel)) / 2,
-                    TOP_Y + 7,
-                    COL_TEXT_PRIMARY,
-                    true
-            );
-
             CacheStats stats = this.bridge.cacheStats();
             int pending = this.extractor.pendingCount();
+            String seedPart = this.activeSeed.isPresent()
+                    ? ("  •  " + Component.translatable("screen.rustmap.seed_label").getString()
+                            + ": " + this.activeSeed.getAsLong())
+                    : "";
             String telemetry = String.format(
                     Locale.ROOT,
-                    "%s  •  %d, %d, %d  •  %d ch (+%d)  •  %.1f b/px",
+                    "%s  •  %d, %d, %d  •  %d ch (+%d)  •  %.1f b/px%s",
                     dimKey.replace("minecraft:", ""),
                     info.blockX(),
                     info.blockY(),
                     info.blockZ(),
                     stats.cachedChunks(),
                     pending,
-                    this.camera.blocksPerPixel()
+                    this.camera.blocksPerPixel(),
+                    seedPart
             );
             int tw = this.font.width(telemetry) + 16;
             int tx = this.width - tw - PAD;
-            if (tx > this.btnSeedApplyX + this.btnSeedApplyW + 8) {
-                drawGlassBox(guiGraphics, tx, TOP_Y, tw, TOP_H, COL_PANEL_BG, COL_BORDER);
-                guiGraphics.text(this.font, telemetry, tx + 8, TOP_Y + 7, COL_TEXT_SECONDARY, true);
+            if (tx > this.btnInfoX + this.btnInfoW + 8) {
+                this.infoPillX = tx;
+                this.infoPillW = tw;
+                boolean infoHover = isInside(mouseX, mouseY, tx, TOP_Y, tw, TOP_H);
+                drawGlassBox(
+                        guiGraphics,
+                        tx,
+                        TOP_Y,
+                        tw,
+                        TOP_H,
+                        infoHover ? COL_BTN_HOVER : COL_PANEL_BG,
+                        infoHover ? COL_BORDER_ACTIVE : COL_BORDER
+                );
+                guiGraphics.text(
+                        this.font,
+                        telemetry,
+                        tx + 8,
+                        TOP_Y + 7,
+                        infoHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
+                        true
+                );
             }
         }
+    }
+
+    private void drawToolbarTab(
+            GuiGraphicsExtractor guiGraphics,
+            int x,
+            int y,
+            int w,
+            int h,
+            String text,
+            boolean active,
+            boolean hovered
+    ) {
+        int bg = active ? COL_BTN_ACTIVE : (hovered ? COL_BTN_HOVER : COL_BTN_BG);
+        int border = (active || hovered) ? COL_BORDER_ACTIVE : COL_BORDER;
+        drawGlassBox(guiGraphics, x, y, w, h, bg, border);
+        if (active) {
+            // Subtle bottom accent bar instead of green square
+            guiGraphics.fill(x + 4, y + h - 2, x + w - 4, y + h - 1, COL_ACCENT);
+        }
+        int tx = x + (w - this.font.width(text)) / 2;
+        guiGraphics.text(
+                this.font,
+                text,
+                tx,
+                y + 7,
+                active ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
+                true
+        );
     }
 
     private void renderFilterDrawer(GuiGraphicsExtractor guiGraphics, int dimId, int mouseX, int mouseY) {
@@ -686,8 +697,8 @@ public final class WorldMapScreen extends Screen {
                 DRAWER_Y + 6,
                 DRAWER_W - 58,
                 18,
-                0xEE090E18,
-                searchFocused ? COL_BORDER_ACCENT : COL_BORDER
+                COL_INPUT_BG,
+                searchFocused ? COL_BORDER_ACTIVE : COL_BORDER
         );
 
         boolean findHover = isInside(mouseX, mouseY, this.btnFindNearestX, this.btnFindNearestY, this.btnFindNearestW, 18);
@@ -697,8 +708,8 @@ public final class WorldMapScreen extends Screen {
                 this.btnFindNearestY,
                 this.btnFindNearestW,
                 18,
-                findHover ? COL_BTN_ACTIVE : COL_BTN_BG,
-                findHover ? COL_BORDER_ACCENT : COL_BORDER
+                findHover ? COL_BTN_HOVER : COL_BTN_BG,
+                findHover ? COL_BORDER_ACTIVE : COL_BORDER
         );
         Component findLabel = Component.translatable("screen.rustmap.find");
         guiGraphics.text(
@@ -713,44 +724,34 @@ public final class WorldMapScreen extends Screen {
         // "All" & "None" quick buttons
         boolean allHover = isInside(mouseX, mouseY, this.btnAllX, this.btnAllY, this.btnAllW, 16);
         drawGlassBox(guiGraphics, this.btnAllX, this.btnAllY, this.btnAllW, 16,
-                allHover ? COL_BTN_HOVER : COL_BTN_BG, COL_BORDER);
+                allHover ? COL_BTN_HOVER : COL_BTN_BG, allHover ? COL_BORDER_ACTIVE : COL_BORDER);
         Component allLabel = Component.translatable("screen.rustmap.all");
         guiGraphics.text(this.font, allLabel,
                 this.btnAllX + (this.btnAllW - this.font.width(allLabel)) / 2,
-                this.btnAllY + 4, COL_TEXT_SECONDARY, true);
+                this.btnAllY + 4, allHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
 
         boolean noneHover = isInside(mouseX, mouseY, this.btnNoneX, this.btnNoneY, this.btnNoneW, 16);
         drawGlassBox(guiGraphics, this.btnNoneX, this.btnNoneY, this.btnNoneW, 16,
-                noneHover ? COL_BTN_HOVER : COL_BTN_BG, COL_BORDER);
+                noneHover ? COL_BTN_HOVER : COL_BTN_BG, noneHover ? COL_BORDER_ACTIVE : COL_BORDER);
         Component noneLabel = Component.translatable("screen.rustmap.none");
         guiGraphics.text(this.font, noneLabel,
                 this.btnNoneX + (this.btnNoneW - this.font.width(noneLabel)) / 2,
-                this.btnNoneY + 4, COL_TEXT_SECONDARY, true);
+                this.btnNoneY + 4, noneHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
 
-        // Structure filter rows with real Minecraft item icons
+        // Structure filter rows with real Minecraft item icons & sleek pill toggle switches
         int y = DRAWER_Y + 50;
         for (int kind : filteredKinds) {
             boolean enabled = (this.structureMask & StructurePin.bit(kind)) != 0;
-            boolean rowHover = isInside(mouseX, mouseY, DRAWER_X + 4, y, DRAWER_W - 8, ROW_H);
-            if (rowHover) {
-                guiGraphics.fill(DRAWER_X + 4, y, DRAWER_X + DRAWER_W - 4, y + ROW_H, COL_BTN_HOVER);
-            }
-            if (enabled) {
-                guiGraphics.fill(DRAWER_X + 4, y + 3, DRAWER_X + 6, y + ROW_H - 3, StructurePin.accentColor(kind));
-            }
-            drawScaledItem(guiGraphics, STRUCTURE_ICONS[kind], DRAWER_X + 10, y + 4, 0.75f);
-            Component name = Component.translatable(StructurePin.translationKey(kind));
-            guiGraphics.text(
-                    this.font,
-                    name,
-                    DRAWER_X + 27,
-                    y + 6,
-                    enabled ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
-                    true
+            drawFilterRow(
+                    guiGraphics,
+                    y,
+                    STRUCTURE_ICONS[kind],
+                    Component.translatable(StructurePin.translationKey(kind)),
+                    enabled,
+                    StructurePin.accentColor(kind),
+                    mouseX,
+                    mouseY
             );
-            // Status dot on right
-            int dotX = DRAWER_X + DRAWER_W - 14;
-            guiGraphics.fill(dotX, y + 7, dotX + 6, y + 13, enabled ? COL_DOT_ON : COL_DOT_OFF);
             y += ROW_H;
         }
 
@@ -758,20 +759,30 @@ public final class WorldMapScreen extends Screen {
         guiGraphics.fill(DRAWER_X + 8, y + 3, DRAWER_X + DRAWER_W - 8, y + 4, COL_BORDER);
         y += 8;
 
-        drawMarkerFilterRow(
-                guiGraphics, y, ICON_SPAWN,
+        drawFilterRow(
+                guiGraphics,
+                y,
+                ICON_SPAWN,
                 Component.translatable("screen.rustmap.world_spawn"),
-                this.showSpawn, COL_SPAWN_ACCENT, mouseX, mouseY
+                this.showSpawn,
+                COL_SPAWN_ACCENT,
+                mouseX,
+                mouseY
         );
         y += ROW_H;
-        drawMarkerFilterRow(
-                guiGraphics, y, ICON_DEATH,
+        drawFilterRow(
+                guiGraphics,
+                y,
+                ICON_DEATH,
                 Component.translatable("screen.rustmap.death_points"),
-                this.showDeaths, COL_DEATH_ACCENT, mouseX, mouseY
+                this.showDeaths,
+                COL_DEATH_ACCENT,
+                mouseX,
+                mouseY
         );
     }
 
-    private void drawMarkerFilterRow(
+    private void drawFilterRow(
             GuiGraphicsExtractor guiGraphics,
             int y,
             ItemStack icon,
@@ -786,13 +797,28 @@ public final class WorldMapScreen extends Screen {
             guiGraphics.fill(DRAWER_X + 4, y, DRAWER_X + DRAWER_W - 4, y + ROW_H, COL_BTN_HOVER);
         }
         if (enabled) {
-            guiGraphics.fill(DRAWER_X + 4, y + 3, DRAWER_X + 6, y + ROW_H - 3, accent);
+            guiGraphics.fill(DRAWER_X + 4, y + 4, DRAWER_X + 6, y + ROW_H - 4, accent);
         }
         drawScaledItem(guiGraphics, icon, DRAWER_X + 10, y + 4, 0.75f);
-        guiGraphics.text(this.font, label, DRAWER_X + 27, y + 6,
-                enabled ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
-        int dotX = DRAWER_X + DRAWER_W - 14;
-        guiGraphics.fill(dotX, y + 7, dotX + 6, y + 13, enabled ? COL_DOT_ON : COL_DOT_OFF);
+        guiGraphics.text(
+                this.font,
+                label,
+                DRAWER_X + 27,
+                y + 6,
+                enabled ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
+                true
+        );
+        drawPillSwitch(guiGraphics, DRAWER_X + DRAWER_W - 28, y + 5, enabled);
+    }
+
+    /** Draws a sleek 20x10 obsidian pill toggle switch (replaces raw green squares). */
+    private static void drawPillSwitch(GuiGraphicsExtractor guiGraphics, int x, int y, boolean on) {
+        int track = on ? COL_SWITCH_ON : COL_SWITCH_OFF;
+        int border = on ? COL_BORDER_ACTIVE : COL_BORDER;
+        drawGlassBox(guiGraphics, x, y, 20, 10, track, border);
+        int knobX = on ? (x + 11) : (x + 2);
+        int knobColor = on ? COL_KNOB_ON : COL_KNOB_OFF;
+        guiGraphics.fill(knobX, y + 2, knobX + 7, y + 8, knobColor);
     }
 
     private void renderBottomCursorPill(
@@ -816,11 +842,12 @@ public final class WorldMapScreen extends Screen {
             int mouseY
     ) {
         String text = String.format(Locale.ROOT, "%s  •  %d, %d", marker.title(), marker.x(), marker.z());
-        int tw = this.font.width(text) + 14;
+        int tw = this.font.width(text) + 16;
         int tx = Math.min(this.width - tw - 8, mouseX + 12);
         int ty = Math.max(TOP_Y + TOP_H + 6, mouseY - 22);
-        drawGlassBox(guiGraphics, tx, ty, tw, 18, COL_PANEL_BG, marker.accentColor());
-        guiGraphics.text(this.font, text, tx + 7, ty + 5, COL_TEXT_PRIMARY, true);
+        drawGlassBox(guiGraphics, tx, ty, tw, 18, COL_PANEL_BG, COL_BORDER_ACTIVE);
+        guiGraphics.fill(tx + 1, ty + 1, tx + 3, ty + 17, marker.accentColor());
+        guiGraphics.text(this.font, text, tx + 8, ty + 5, COL_TEXT_PRIMARY, true);
     }
 
     private void renderContextMenu(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY) {
@@ -828,10 +855,12 @@ public final class WorldMapScreen extends Screen {
         int x = this.ctxMenuX;
         int y = this.ctxMenuY;
 
-        drawGlassBox(guiGraphics, x, y, CTX_MENU_W, menuH, COL_PANEL_BG, COL_BORDER_ACCENT);
+        // Uses exact same Obsidian Dark tokens as the rest of the UI
+        drawGlassBox(guiGraphics, x, y, CTX_MENU_W, menuH, COL_PANEL_BG, COL_BORDER_ACTIVE);
         guiGraphics.fill(x + 1, y + 1, x + CTX_MENU_W - 1, y + CTX_HEADER_H, COL_PANEL_HEADER);
+        guiGraphics.fill(x + 1, y + CTX_HEADER_H, x + CTX_MENU_W - 1, y + CTX_HEADER_H + 1, COL_BORDER);
         String header = String.format(Locale.ROOT, "X %d, Z %d", this.ctxWorldX, this.ctxWorldZ);
-        guiGraphics.text(this.font, header, x + 8, y + 5, COL_BORDER_ACCENT, true);
+        guiGraphics.text(this.font, header, x + 8, y + 6, COL_TEXT_SECONDARY, true);
 
         Component[] labels = {
                 Component.translatable("screen.rustmap.ctx_teleport"),
@@ -843,29 +872,17 @@ public final class WorldMapScreen extends Screen {
             int iy = y + CTX_HEADER_H + 3 + i * CTX_ITEM_H;
             boolean hovered = isInside(mouseX, mouseY, x + 2, iy, CTX_MENU_W - 4, CTX_ITEM_H);
             if (hovered) {
-                guiGraphics.fill(x + 2, iy, x + CTX_MENU_W - 2, iy + CTX_ITEM_H, COL_BTN_ACTIVE);
+                guiGraphics.fill(x + 2, iy, x + CTX_MENU_W - 2, iy + CTX_ITEM_H, COL_BTN_HOVER);
             }
-            guiGraphics.text(this.font, labels[i], x + 8, iy + 6,
-                    hovered ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
+            guiGraphics.text(
+                    this.font,
+                    labels[i],
+                    x + 8,
+                    iy + 6,
+                    hovered ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
+                    true
+            );
         }
-    }
-
-    private void drawTogglePill(
-            GuiGraphicsExtractor guiGraphics,
-            int x,
-            int y,
-            int w,
-            int h,
-            Component label,
-            boolean active,
-            boolean hovered
-    ) {
-        int bg = active ? (hovered ? COL_BTN_HOVER : COL_BTN_ACTIVE) : (hovered ? COL_BTN_HOVER : COL_BTN_BG);
-        int border = active ? COL_BORDER_ACCENT : COL_BORDER;
-        drawGlassBox(guiGraphics, x, y, w, h, bg, border);
-        guiGraphics.fill(x + 7, y + 8, x + 13, y + 14, active ? COL_DOT_ON : COL_DOT_OFF);
-        guiGraphics.text(this.font, label, x + 17, y + 7,
-                active ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
     }
 
     private static void drawGlassBox(
@@ -916,8 +933,11 @@ public final class WorldMapScreen extends Screen {
                 return true;
             }
         }
-        int topRightX = this.showDetails ? this.btnSeedApplyX + this.btnSeedApplyW : this.btnInfoX + this.btnInfoW;
+        int topRightX = this.btnInfoX + this.btnInfoW;
         if (isInside(mx, my, PAD, TOP_Y, topRightX - PAD, TOP_H)) {
+            return true;
+        }
+        if (this.infoPillW > 0 && isInside(mx, my, this.infoPillX, TOP_Y, this.infoPillW, TOP_H)) {
             return true;
         }
         if (this.filterDrawerOpen) {
@@ -953,7 +973,6 @@ public final class WorldMapScreen extends Screen {
             return;
         }
 
-        // Ensure searched structure kinds are visible on the map!
         if ((this.structureMask & queryMask) == 0) {
             this.structureMask |= queryMask;
             this.onStructureMaskChanged.accept(this.structureMask);
@@ -993,12 +1012,16 @@ public final class WorldMapScreen extends Screen {
         int idx = relY >= 0 ? relY / CTX_ITEM_H : -1;
         this.ctxMenuOpen = false;
 
+        if (idx >= 0 && idx <= 2) {
+            playClickSound();
+        }
         if (idx == 0) {
             teleportTo(this.ctxWorldX, this.ctxWorldZ);
         } else if (idx == 1) {
             if (this.minecraft != null) {
                 this.minecraft.keyboardHandler.setClipboard(this.ctxWorldX + " " + this.ctxWorldZ);
-                showToast("Copied: " + this.ctxWorldX + " " + this.ctxWorldZ);
+                showToast(Component.translatable("screen.rustmap.copied_toast",
+                        this.ctxWorldX + " " + this.ctxWorldZ).getString());
             }
         } else if (idx == 2) {
             this.camera.centerOn(this.ctxWorldX, this.ctxWorldZ);
@@ -1027,23 +1050,32 @@ public final class WorldMapScreen extends Screen {
 
     private boolean handleToolbarAndDrawerClick(double mx, double my) {
         if (isInside(mx, my, this.btnChunksX, TOP_Y, this.btnChunksW, TOP_H)) {
+            playClickSound();
             this.showRealChunks = !this.showRealChunks;
             this.onShowRealChanged.accept(this.showRealChunks);
             return true;
         }
         if (isInside(mx, my, this.btnFilterX, TOP_Y, this.btnFilterW, TOP_H)) {
+            playClickSound();
             this.filterDrawerOpen = !this.filterDrawerOpen;
             syncEditBoxVisibility();
             return true;
         }
         if (isInside(mx, my, this.btnInfoX, TOP_Y, this.btnInfoW, TOP_H)) {
+            playClickSound();
             this.showDetails = !this.showDetails;
             this.onShowDetailsChanged.accept(this.showDetails);
-            syncEditBoxVisibility();
             return true;
         }
-        if (this.showDetails && isInside(mx, my, this.btnSeedApplyX, TOP_Y, this.btnSeedApplyW, TOP_H)) {
-            applySeedFromBox();
+        if (this.infoPillW > 0
+                && this.activeSeed.isPresent()
+                && isInside(mx, my, this.infoPillX, TOP_Y, this.infoPillW, TOP_H)) {
+            playClickSound();
+            if (this.minecraft != null) {
+                String seedStr = Long.toString(this.activeSeed.getAsLong());
+                this.minecraft.keyboardHandler.setClipboard(seedStr);
+                showToast(Component.translatable("screen.rustmap.seed_copied_toast", seedStr).getString());
+            }
             return true;
         }
 
@@ -1055,10 +1087,12 @@ public final class WorldMapScreen extends Screen {
                 return false;
             }
             if (isInside(mx, my, this.btnFindNearestX, this.btnFindNearestY, this.btnFindNearestW, 18)) {
+                playClickSound();
                 jumpToNearestFilteredStructure();
                 return true;
             }
             if (isInside(mx, my, this.btnAllX, this.btnAllY, this.btnAllW, 16)) {
+                playClickSound();
                 for (int kind : filteredKinds) {
                     this.structureMask |= StructurePin.bit(kind);
                 }
@@ -1066,6 +1100,7 @@ public final class WorldMapScreen extends Screen {
                 return true;
             }
             if (isInside(mx, my, this.btnNoneX, this.btnNoneY, this.btnNoneW, 16)) {
+                playClickSound();
                 for (int kind : filteredKinds) {
                     this.structureMask &= ~StructurePin.bit(kind);
                 }
@@ -1075,6 +1110,7 @@ public final class WorldMapScreen extends Screen {
             int y = DRAWER_Y + 50;
             for (int kind : filteredKinds) {
                 if (isInside(mx, my, DRAWER_X + 4, y, DRAWER_W - 8, ROW_H)) {
+                    playClickSound();
                     this.structureMask ^= StructurePin.bit(kind);
                     this.onStructureMaskChanged.accept(this.structureMask);
                     return true;
@@ -1083,47 +1119,21 @@ public final class WorldMapScreen extends Screen {
             }
             y += 8;
             if (isInside(mx, my, DRAWER_X + 4, y, DRAWER_W - 8, ROW_H)) {
+                playClickSound();
                 this.showSpawn = !this.showSpawn;
                 this.onShowSpawnChanged.accept(this.showSpawn);
                 return true;
             }
             y += ROW_H;
             if (isInside(mx, my, DRAWER_X + 4, y, DRAWER_W - 8, ROW_H)) {
+                playClickSound();
                 this.showDeaths = !this.showDeaths;
                 this.onShowDeathsChanged.accept(this.showDeaths);
                 return true;
             }
-            // Click inside drawer background (e.g. search box) — let EditBox handle if inside it.
             return false;
         }
         return false;
-    }
-
-    private void applySeedFromBox() {
-        if (this.seedBox == null) {
-            return;
-        }
-        String raw = this.seedBox.getValue().trim();
-        if (raw.isEmpty()) {
-            this.activeSeed = OptionalLong.empty();
-            this.bridge.setWorldSeed(false, 0L);
-        } else {
-            long parsed = parseMinecraftSeed(raw);
-            this.activeSeed = OptionalLong.of(parsed);
-            this.seedBox.setValue(Long.toString(parsed));
-            this.bridge.setWorldSeed(true, parsed);
-        }
-        this.lastStructDim = Integer.MIN_VALUE;
-        this.seedBox.setFocused(false);
-        this.onSeedChanged.accept(this.activeSeed);
-    }
-
-    private static long parseMinecraftSeed(String text) {
-        try {
-            return Long.parseLong(text);
-        } catch (NumberFormatException ignored) {
-            return text.hashCode();
-        }
     }
 
     private static String formatBiomeName(String raw) {
@@ -1208,12 +1218,8 @@ public final class WorldMapScreen extends Screen {
             if (super.mouseClicked(event, isDoubleClick)) {
                 return true;
             }
-            // Clicking on the map unfocuses text boxes.
             if (this.searchBox != null) {
                 this.searchBox.setFocused(false);
-            }
-            if (this.seedBox != null) {
-                this.seedBox.setFocused(false);
             }
             return true;
         }
@@ -1232,6 +1238,7 @@ public final class WorldMapScreen extends Screen {
         if (event.isRightMouse() && this.rmbPressed) {
             this.rmbPressed = false;
             if (!this.rmbDragged && !isPointerOverUi(event.x(), event.y(), activeDimensionId())) {
+                playClickSound();
                 int menuH = CTX_HEADER_H + CTX_ITEM_H * 3 + 6;
                 this.ctxWorldX = this.camera.screenToBlockX(event.x(), this.width);
                 this.ctxWorldZ = this.camera.screenToBlockZ(event.y(), this.height);
@@ -1280,22 +1287,12 @@ public final class WorldMapScreen extends Screen {
         int key = event.key();
         if (this.searchBox != null && this.searchBox.isFocused()) {
             if (key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER) {
+                playClickSound();
                 jumpToNearestFilteredStructure();
                 return true;
             }
             if (key == InputConstants.KEY_ESCAPE) {
                 this.searchBox.setFocused(false);
-                return true;
-            }
-            return super.keyPressed(event);
-        }
-        if (this.seedBox != null && this.seedBox.isFocused()) {
-            if (key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER) {
-                applySeedFromBox();
-                return true;
-            }
-            if (key == InputConstants.KEY_ESCAPE) {
-                this.seedBox.setFocused(false);
                 return true;
             }
             return super.keyPressed(event);
@@ -1316,25 +1313,28 @@ public final class WorldMapScreen extends Screen {
             return true;
         }
         if (key == InputConstants.KEY_C) {
+            playClickSound();
             this.showRealChunks = !this.showRealChunks;
             this.onShowRealChanged.accept(this.showRealChunks);
             return true;
         }
         if (key == InputConstants.KEY_F) {
+            playClickSound();
             this.filterDrawerOpen = !this.filterDrawerOpen;
             syncEditBoxVisibility();
             return true;
         }
         if (key == InputConstants.KEY_I) {
+            playClickSound();
             this.showDetails = !this.showDetails;
             this.onShowDetailsChanged.accept(this.showDetails);
-            syncEditBoxVisibility();
             return true;
         }
         if (key == InputConstants.KEY_R
                 || key == InputConstants.KEY_SPACE
                 || key == InputConstants.KEY_HOME) {
             if (this.minecraft != null && this.minecraft.player != null) {
+                playClickSound();
                 LocalPlayer p = this.minecraft.player;
                 this.camera.centerOn(p.getX(), p.getZ());
                 if (key == InputConstants.KEY_R) {

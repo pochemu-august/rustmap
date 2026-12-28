@@ -1,6 +1,6 @@
 [package]
 name = "map-gen"
-description = "Deterministic, seed-based multi-threaded speculative terrain generation for RustMap3D."
+description = "Exact Minecraft 26.4.1 seed-based biome and structure generator for RustMap."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

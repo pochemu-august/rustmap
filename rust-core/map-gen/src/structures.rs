@@ -4,11 +4,55 @@
 
 #![allow(clippy::similar_names)]
 
+use std::collections::HashMap;
+
 use map_core::Dimension;
+use rayon::prelude::*;
 
 use crate::biome_colors::biome_name;
 use crate::climate::WorldBiomeGenerator;
 use crate::rng::{LegacyRandom, McRandom};
+
+/// Maximum number of region evaluations retained in [`StructureCache`].
+const MAX_CACHED_REGIONS: usize = 65_536;
+
+/// Per-region cache `(dimension_id, kind_or_complex, rx, rz) -> Option<StructurePin>` so panning
+/// and zooming over previously visited map regions runs in nanoseconds with zero redundant 6D
+/// biome sampling.
+#[derive(Debug, Default)]
+pub struct StructureCache {
+    regions: HashMap<(u8, u8, i32, i32), Option<StructurePin>>,
+}
+
+impl StructureCache {
+    /// Creates an empty structure region cache.
+    pub fn new() -> Self {
+        Self {
+            regions: HashMap::with_capacity(2048),
+        }
+    }
+
+    /// Clears all cached region lookups (must be called when the world seed changes).
+    pub fn clear(&mut self) {
+        self.regions.clear();
+    }
+
+    /// Number of cached region entries.
+    pub fn len(&self) -> usize {
+        self.regions.len()
+    }
+
+    /// Returns true if no region entries are cached.
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
+    fn ensure_capacity(&mut self, incoming: usize) {
+        if self.regions.len().saturating_add(incoming) > MAX_CACHED_REGIONS {
+            self.regions.clear();
+        }
+    }
+}
 
 /// Structure kind identifier exported across C-ABI.
 #[repr(u8)]
@@ -160,6 +204,33 @@ pub fn find_structures_in_bounds(
     enabled_mask: u32,
     max_results: usize,
 ) -> Vec<StructurePin> {
+    let mut temp_cache = StructureCache::default();
+    find_structures_cached(
+        &mut temp_cache,
+        biome_gen,
+        dimension,
+        min_block_x,
+        max_block_x,
+        min_block_z,
+        max_block_z,
+        enabled_mask,
+        max_results,
+    )
+}
+
+/// Cached, `rayon`-parallelized version of [`find_structures_in_bounds`].
+#[allow(clippy::too_many_arguments)]
+pub fn find_structures_cached(
+    cache: &mut StructureCache,
+    biome_gen: &WorldBiomeGenerator,
+    dimension: Dimension,
+    min_block_x: i32,
+    max_block_x: i32,
+    min_block_z: i32,
+    max_block_z: i32,
+    enabled_mask: u32,
+    max_results: usize,
+) -> Vec<StructurePin> {
     if max_results == 0
         || enabled_mask == 0
         || min_block_x > max_block_x
@@ -192,6 +263,7 @@ pub fn find_structures_in_bounds(
                     break;
                 }
                 scan_spec_center_out(
+                    cache,
                     biome_gen,
                     dimension,
                     seed,
@@ -210,6 +282,7 @@ pub fn find_structures_in_bounds(
             let want_bastion = (enabled_mask & StructureKind::BastionRemnant.bit()) != 0;
             if want_fortress || want_bastion {
                 scan_nether_center_out(
+                    cache,
                     biome_gen,
                     seed,
                     min_cx,
@@ -226,6 +299,7 @@ pub fn find_structures_in_bounds(
         Dimension::End => {
             if (enabled_mask & StructureKind::EndCity.bit()) != 0 {
                 scan_spec_center_out(
+                    cache,
                     biome_gen,
                     dimension,
                     seed,
@@ -288,6 +362,7 @@ pub fn find_nearest_structure(
 
 #[allow(clippy::too_many_arguments)]
 fn scan_spec_center_out(
+    cache: &mut StructureCache,
     biome_gen: &WorldBiomeGenerator,
     dimension: Dimension,
     seed: i64,
@@ -325,24 +400,56 @@ fn scan_spec_center_out(
         dx * dx + dz * dz
     });
 
+    let dim_u8 = u8::try_from(dimension.id()).unwrap_or(0);
+    let kind_u8 = spec.kind as u8;
     let mut added = 0usize;
-    for (rx, rz) in regions {
-        let (cx, cz) = potential_chunk(seed, rx, rz, spec);
-        if cx < min_cx || cx > max_cx || cz < min_cz || cz > max_cz {
-            continue;
+
+    // Process center-out in batches of 128 so rayon evaluates cache misses in parallel across all
+    // CPU cores while still exiting early as soon as `limit` structures are found.
+    for batch in regions.chunks(128) {
+        let mut misses: Vec<(i32, i32)> = Vec::new();
+        for &(rx, rz) in batch {
+            if !cache.regions.contains_key(&(dim_u8, kind_u8, rx, rz)) {
+                misses.push((rx, rz));
+            }
         }
-        let bx = cx * 16 + 8;
-        let bz = cz * 16 + 8;
-        let sample = biome_gen.sample_block(dimension, bx, bz);
-        if biome_allows_structure(spec.kind, biome_name(sample.biome_id)) {
-            out.push(StructurePin {
-                block_x: bx,
-                block_z: bz,
-                kind: spec.kind,
-            });
-            added += 1;
-            if added >= limit {
-                return;
+        if !misses.is_empty() {
+            let computed: Vec<((i32, i32), Option<StructurePin>)> = misses
+                .par_iter()
+                .map(|&(rx, rz)| {
+                    let (cx, cz) = potential_chunk(seed, rx, rz, spec);
+                    let bx = cx * 16 + 8;
+                    let bz = cz * 16 + 8;
+                    let sample = biome_gen.sample_block(dimension, bx, bz);
+                    let pin = if biome_allows_structure(spec.kind, biome_name(sample.biome_id)) {
+                        Some(StructurePin {
+                            block_x: bx,
+                            block_z: bz,
+                            kind: spec.kind,
+                        })
+                    } else {
+                        None
+                    };
+                    ((rx, rz), pin)
+                })
+                .collect();
+            cache.ensure_capacity(computed.len());
+            for ((rx, rz), pin) in computed {
+                cache.regions.insert((dim_u8, kind_u8, rx, rz), pin);
+            }
+        }
+
+        for &(rx, rz) in batch {
+            if let Some(Some(pin)) = cache.regions.get(&(dim_u8, kind_u8, rx, rz)) {
+                let cx = pin.block_x >> 4;
+                let cz = pin.block_z >> 4;
+                if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
+                    out.push(*pin);
+                    added += 1;
+                    if added >= limit {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -350,6 +457,7 @@ fn scan_spec_center_out(
 
 #[allow(clippy::too_many_arguments)]
 fn scan_nether_center_out(
+    cache: &mut StructureCache,
     biome_gen: &WorldBiomeGenerator,
     seed: i64,
     min_cx: i32,
@@ -388,38 +496,77 @@ fn scan_nether_center_out(
         dx * dx + dz * dz
     });
 
+    let dim_u8 = u8::try_from(Dimension::Nether.id()).unwrap_or(1);
+    let complex_tag = 250u8;
     let mut added = 0usize;
-    for (rx, rz) in regions {
-        let (cx, cz) = potential_chunk(seed, rx, rz, spec);
-        if cx < min_cx || cx > max_cx || cz < min_cz || cz > max_cz {
-            continue;
-        }
-        let mut rng = region_rng(seed, rx, rz, spec.salt);
-        let _ = rng.next_int_bound(spec.spacing - spec.separation);
-        let _ = rng.next_int_bound(spec.spacing - spec.separation);
-        let is_fortress = rng.next_int_bound(5) < 2;
 
-        let bx = cx * 16 + 8;
-        let bz = cz * 16 + 8;
-        let bname = biome_name(biome_gen.sample_block(Dimension::Nether, bx, bz).biome_id);
-        let kind = if is_fortress {
-            if !want_fortress {
-                continue;
+    for batch in regions.chunks(128) {
+        let mut misses: Vec<(i32, i32)> = Vec::new();
+        for &(rx, rz) in batch {
+            if !cache.regions.contains_key(&(dim_u8, complex_tag, rx, rz)) {
+                misses.push((rx, rz));
             }
-            StructureKind::NetherFortress
-        } else if want_bastion && bname != "basalt_deltas" {
-            StructureKind::BastionRemnant
-        } else {
-            continue;
-        };
-        out.push(StructurePin {
-            block_x: bx,
-            block_z: bz,
-            kind,
-        });
-        added += 1;
-        if added >= limit {
-            return;
+        }
+        if !misses.is_empty() {
+            let computed: Vec<((i32, i32), Option<StructurePin>)> = misses
+                .par_iter()
+                .map(|&(rx, rz)| {
+                    let (cx, cz) = potential_chunk(seed, rx, rz, spec);
+                    let mut rng = region_rng(seed, rx, rz, spec.salt);
+                    let _ = rng.next_int_bound(spec.spacing - spec.separation);
+                    let _ = rng.next_int_bound(spec.spacing - spec.separation);
+                    let is_fortress = rng.next_int_bound(5) < 2;
+
+                    let bx = cx * 16 + 8;
+                    let bz = cz * 16 + 8;
+                    let pin = if is_fortress {
+                        Some(StructurePin {
+                            block_x: bx,
+                            block_z: bz,
+                            kind: StructureKind::NetherFortress,
+                        })
+                    } else {
+                        let bname =
+                            biome_name(biome_gen.sample_block(Dimension::Nether, bx, bz).biome_id);
+                        if bname == "basalt_deltas" {
+                            None
+                        } else {
+                            Some(StructurePin {
+                                block_x: bx,
+                                block_z: bz,
+                                kind: StructureKind::BastionRemnant,
+                            })
+                        }
+                    };
+                    ((rx, rz), pin)
+                })
+                .collect();
+            cache.ensure_capacity(computed.len());
+            for ((rx, rz), pin) in computed {
+                cache.regions.insert((dim_u8, complex_tag, rx, rz), pin);
+            }
+        }
+
+        for &(rx, rz) in batch {
+            if let Some(Some(pin)) = cache.regions.get(&(dim_u8, complex_tag, rx, rz)) {
+                let wanted = match pin.kind {
+                    StructureKind::NetherFortress => want_fortress,
+                    StructureKind::BastionRemnant => want_bastion,
+                    _ => false,
+                };
+                if !wanted {
+                    continue;
+                }
+                let cx = pin.block_x >> 4;
+                let cz = pin.block_z >> 4;
+                if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
+                    out.push(*pin);
+                    added += 1;
+                    if added >= limit {
+                        return;
+                    }
+                }
+            }
         }
     }
 }

@@ -15,8 +15,8 @@ pub use biome_colors::{biome_name, biome_rgb, is_water_biome};
 pub use climate::{BiomeSample, WorldBiomeGenerator};
 pub use seed::{WorldSeed, splitmix64};
 pub use structures::{
-    ALL_STRUCTURES_MASK, StructureKind, StructurePin, find_nearest_structure,
-    find_structures_in_bounds,
+    ALL_STRUCTURES_MASK, StructureCache, StructureKind, StructurePin, find_nearest_structure,
+    find_structures_cached, find_structures_in_bounds,
 };
 pub use tiles::{
     DEFAULT_MAX_CACHED_TILES, MAX_ZOOM_LEVEL, MapTile, TILE_SIZE, TileCache, TileKey,

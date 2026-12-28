@@ -46,6 +46,7 @@ public final class RustMapClient implements ClientModInitializer {
     }
 
     private final LoadedChunkExtractor chunkExtractor = new LoadedChunkExtractor();
+    private final WorldMapDiskStorage diskStorage = new WorldMapDiskStorage();
     private final Map2dCamera mapCamera = new Map2dCamera();
     private final Map2dRenderer map2dRenderer = new Map2dRenderer();
     private final List<DeathPoint> deathPoints = new ArrayList<>();
@@ -110,16 +111,34 @@ public final class RustMapClient implements ClientModInitializer {
         LocalPlayer player = client.player;
         ClientLevel level = client.level;
         if (player != null && level != null && this.bridge != null) {
-            syncSingleplayerSeedIfNeeded(client);
+            syncWorldSessionIfNeeded(client);
             trackPlayerDeaths(player, level);
+
+            // Feed restored chunks from disk gradually (zero join stutter).
+            List<byte[]> restored = this.diskStorage.drainLoadedChunks();
+            for (byte[] chunkBatch : restored) {
+                try {
+                    this.bridge.ingestChunks(chunkBatch);
+                } catch (NativeBridgeException e) {
+                    LOGGER.debug("Skipping incompatible cached chunk batch", e);
+                }
+            }
 
             int playerChunkX = ((int) Math.floor(player.getX())) >> 4;
             int playerChunkZ = ((int) Math.floor(player.getZ())) >> 4;
             try {
-                this.chunkExtractor.tick(client, level, this.bridge, playerChunkX, playerChunkZ);
+                this.chunkExtractor.tick(
+                        client,
+                        level,
+                        this.bridge,
+                        this.diskStorage,
+                        playerChunkX,
+                        playerChunkZ
+                );
             } catch (NativeBridgeException e) {
                 LOGGER.warn("Background chunk extraction tick failed", e);
             }
+            this.diskStorage.tickFlushIfDue();
         }
 
         while (this.openMapKey.consumeClick()) {
@@ -160,19 +179,47 @@ public final class RustMapClient implements ClientModInitializer {
         while (this.deathPoints.size() > MAX_RECORDED_DEATHS) {
             this.deathPoints.remove(this.deathPoints.size() - 1);
         }
+        this.diskStorage.saveDeaths(this.deathPoints);
     }
 
-    private void syncSingleplayerSeedIfNeeded(Minecraft client) {
+    private void syncWorldSessionIfNeeded(Minecraft client) {
         if (this.seedSyncedForCurrentWorld) {
             return;
         }
         this.seedSyncedForCurrentWorld = true;
+
+        String worldId;
         IntegratedServer server = client.getSingleplayerServer();
         if (server != null) {
             long seed = server.overworld().getSeed();
             this.activeSeed = OptionalLong.of(seed);
             this.bridge.setWorldSeed(true, seed);
-            LOGGER.info("Detected singleplayer world seed {} for infinite 2D biome atlas", seed);
+            worldId = "sp_" + server.getWorldData().getLevelName() + "_" + Long.toUnsignedString(seed, 36);
+            LOGGER.info("Detected singleplayer world seed {} (cache id={})", seed, worldId);
+        } else if (client.getCurrentServer() != null) {
+            worldId = "mp_" + client.getCurrentServer().ip;
+        } else {
+            worldId = "default";
+        }
+
+        List<DeathPoint> savedDeaths = this.diskStorage.openWorld(client.gameDirectory.toPath(), worldId);
+        for (int i = savedDeaths.size() - 1; i >= 0; i--) {
+            DeathPoint dp = savedDeaths.get(i);
+            recordDeathWithoutSave(dp.dimensionKey(), dp.x(), dp.y(), dp.z());
+        }
+    }
+
+    private void recordDeathWithoutSave(String dimKey, int x, int y, int z) {
+        for (DeathPoint existing : this.deathPoints) {
+            if (existing.dimensionKey().equals(dimKey)
+                    && Math.abs(existing.x() - x) <= 2
+                    && Math.abs(existing.z() - z) <= 2) {
+                return;
+            }
+        }
+        this.deathPoints.add(0, new DeathPoint(dimKey, x, y, z));
+        while (this.deathPoints.size() > MAX_RECORDED_DEATHS) {
+            this.deathPoints.remove(this.deathPoints.size() - 1);
         }
     }
 
@@ -197,7 +244,7 @@ public final class RustMapClient implements ClientModInitializer {
             return;
         }
 
-        syncSingleplayerSeedIfNeeded(client);
+        syncWorldSessionIfNeeded(client);
         this.mapCamera.centerOn(player.getX(), player.getZ());
         client.gui.setScreen(new WorldMapScreen(
                 this.bridge,
@@ -216,12 +263,12 @@ public final class RustMapClient implements ClientModInitializer {
                 m -> this.structureMask = m,
                 v -> this.showSpawn = v,
                 v -> this.showDeaths = v,
-                v -> this.showDetails = v,
-                s -> this.activeSeed = s
+                v -> this.showDetails = v
         ));
     }
 
     private void resetWorldState() {
+        this.diskStorage.flushAndCloseWorld();
         this.chunkExtractor.reset();
         this.deathPoints.clear();
         this.wasPlayerAlive = true;
@@ -238,6 +285,7 @@ public final class RustMapClient implements ClientModInitializer {
     }
 
     private void shutdownAll() {
+        this.diskStorage.shutdown();
         this.chunkExtractor.reset();
         this.map2dRenderer.close();
         if (this.bridge != null) {

@@ -1,5 +1,9 @@
 # RustMap
 
+[![CI](https://github.com/pochemu-august/rustmap/actions/workflows/ci.yml/badge.svg)](https://github.com/pochemu-august/rustmap/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pochemu-august/rustmap?include_prereleases)](https://github.com/pochemu-august/rustmap/releases)
+[![Minecraft](https://img.shields.io/badge/Minecraft-26.4.1-62B47A)](https://fabricmc.net/)
+
 > **Languages:** English | [Русский](README.ru.md)
 
 **RustMap** is a client-side Fabric mod for **Minecraft 26.4.1** that renders an interactive, infinite in-game **2D Seed Map Atlas** across the full **±30,000,000** world (like Chunkbase Seed Map inside Minecraft) with explored real chunks seamlessly overlaid on top.
@@ -17,10 +21,14 @@ All heavy computation — exact vanilla Minecraft 26.4.1 biome generation, non-b
 - **Zero-Stall Async Tiled Atlas (±30,000,000):**
   - Dedicated background `rayon` tile worker with automatic stale-job cancellation, quart deduplication (16× faster at zoom 0, 4× at zoom 1), parent-tile fallback, and bounded LRU caching (`512` tiles ≈ 32 MiB RAM).
   - Smart frame dirty-check skips redundant CPU/GPU uploads whenever the map is static.
-- **Explored Chunk Overlay & Cursor Biome HUD:**
-  - Real loaded chunks (filtering out decorative non-full blocks) seamlessly overlay the seed biome map; toggleable anytime with `C` or **Explored: ON/OFF**.
-  - Live HUD readout of cursor `(X, Z)` coordinates and exact vanilla biome under the mouse pointer.
-  - Automatic seed detection in singleplayer (`IntegratedServer`) + manual seed input for servers.
+- **Persistent Explored Chunks & Death Points (Xaero-style):**
+  - Explored chunks (with snow/ice preservation and per-block biome tinting) are saved per world & dimension as compressed 32×32 region files under `<gameDir>/rustmap/worlds/` and restored asynchronously on join.
+  - World spawn (`Compass`) and recorded death locations (`Skeleton Skull`) are rendered directly on the map and persisted across sessions.
+- **Vanilla Structure Locator, Item Icons & Search Drawer:**
+  - Cached, `rayon`-parallelized vanilla structure finder (Villages, Outposts, Monuments, Mansions, Ancient Cities, Nether Fortresses, Bastions, End Cities, etc.) with real Minecraft item icons, per-structure filter switches, and nearest-structure search (`F`).
+- **Right-Click Context Menu & Obsidian Dark UI:**
+  - Right-click anywhere on the map to **Teleport**, **Copy X, Z**, or **Center**.
+  - Unified dark UI with sound feedback, cursor biome readout, and clickable world seed info (`I`).
 - **Crisp Vector Player Arrow:**
   - Smoothly rotated (`0–360°`) anti-aliased chevron arrow with a dark outline and constant screen-pixel size at any zoom level.
 - **Minecraft 26.4.1 Native Rendering (Vulkan & OpenGL):**
@@ -36,7 +44,10 @@ All heavy computation — exact vanilla Minecraft 26.4.1 biome generation, non-b
 | `M` | Open / close fullscreen 2D World Atlas |
 | `Mouse Drag` or `WASD` / `Arrows` | Pan anywhere across `±30,000,000` blocks |
 | `Mouse Wheel` or `Q` / `E` / `-` / `=` | Smooth exponential zoom (`0.25` .. `96` blocks/pixel) |
-| `C` (or `Explored: ON/OFF` button) | Toggle explored real chunks overlay over seed biomes |
+| `C` | Toggle explored real chunks overlay over seed biomes |
+| `F` | Open / close structure, spawn & death filter drawer |
+| `I` | Toggle top-right telemetry & world seed info (click to copy seed) |
+| `Right Click` | Open context menu (Teleport, Copy X/Z, Center) |
 | `Space` / `Home` | Center map on player |
 | `R` | Center on player & reset zoom |
 | `Esc` / `M` | Close map |
@@ -76,7 +87,7 @@ cd ../minecraft-mod
 ## Documentation
 
 - [Architecture Overview](docs/en/architecture.md)
-- [C-ABI v6 & Java FFM Contract](docs/en/ffi-abi.md)
+- [C-ABI v8 & Java FFM Contract](docs/en/ffi-abi.md)
 
 ## License
 

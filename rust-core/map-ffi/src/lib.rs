@@ -14,13 +14,13 @@ use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use map_core::{ChunkPos, Dimension, PlayerState, PlayerSummary, WorldCache, decode_chunk_batch};
 use map_gen::{
-    DEFAULT_MAX_CACHED_TILES, TILE_SIZE, TileCache, TileKey, WorldBiomeGenerator, biome_name,
-    find_nearest_structure, find_structures_in_bounds, sample_tiles_with_fallback,
+    DEFAULT_MAX_CACHED_TILES, StructureCache, TILE_SIZE, TileCache, TileKey, WorldBiomeGenerator,
+    biome_name, find_nearest_structure, find_structures_cached, sample_tiles_with_fallback,
     select_zoom_level,
 };
 use rayon::prelude::*;
@@ -29,7 +29,7 @@ use rayon::prelude::*;
 pub const RM_ABI_VERSION: u32 = 8;
 
 /// Default maximum explored real chunks retained in native RAM.
-pub const DEFAULT_WORLD_CACHE_CHUNKS: usize = 8192;
+pub const DEFAULT_WORLD_CACHE_CHUNKS: usize = 32_768;
 
 /// Bit 0 of [`RmPlayerInfo::flags`]: set when `block_y` is inside the dimension's build range.
 pub const RM_FLAG_IN_BUILD_RANGE: u32 = 1 << 0;
@@ -161,6 +161,7 @@ pub struct RmContext {
     world_cache: WorldCache,
     biome_gen: Option<Arc<WorldBiomeGenerator>>,
     tile_cache: TileCache,
+    structure_cache: Mutex<StructureCache>,
 }
 
 /// Opaque UTF-8 byte buffer allocated by Rust and released via [`rm_bytes_free`].
@@ -206,6 +207,7 @@ pub extern "C" fn rm_context_new() -> *mut RmContext {
             world_cache: WorldCache::new(DEFAULT_WORLD_CACHE_CHUNKS),
             biome_gen: None,
             tile_cache: TileCache::new(DEFAULT_MAX_CACHED_TILES),
+            structure_cache: Mutex::new(StructureCache::new()),
         });
         LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
         Box::into_raw(ctx)
@@ -317,12 +319,18 @@ pub unsafe extern "C" fn rm_set_world_seed(ctx: *mut RmContext, has_seed: u8, se
             if ctx.biome_gen.is_some() {
                 ctx.biome_gen = None;
                 ctx.tile_cache.clear();
+                if let Ok(mut sc) = ctx.structure_cache.lock() {
+                    sc.clear();
+                }
             }
             return RmStatus::Ok;
         }
         if ctx.biome_gen.as_deref().map(WorldBiomeGenerator::seed) != Some(seed) {
             ctx.biome_gen = Some(Arc::new(WorldBiomeGenerator::new(seed)));
             ctx.tile_cache.clear();
+            if let Ok(mut sc) = ctx.structure_cache.lock() {
+                sc.clear();
+            }
         }
         RmStatus::Ok
     });
@@ -399,16 +407,21 @@ pub unsafe extern "C" fn rm_find_structures(
             return RmStatus::Ok;
         };
 
-        let pins = find_structures_in_bounds(
-            biome_gen,
-            dimension,
-            min_x,
-            max_x,
-            min_z,
-            max_z,
-            enabled_mask,
-            cap,
-        );
+        let pins = if let Ok(mut sc) = ctx.structure_cache.lock() {
+            find_structures_cached(
+                &mut sc,
+                biome_gen,
+                dimension,
+                min_x,
+                max_x,
+                min_z,
+                max_z,
+                enabled_mask,
+                cap,
+            )
+        } else {
+            Vec::new()
+        };
         let written = u32::try_from(pins.len()).unwrap_or(u32::MAX);
         for (i, pin) in pins.iter().enumerate() {
             let raw = RmStructurePin {

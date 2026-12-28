@@ -41,6 +41,7 @@ public final class LoadedChunkExtractor {
     private static final int ACTIVE_CHUNK_REFRESH_TICKS = 40;
 
     private final ChunkBatchWriter batchWriter = new ChunkBatchWriter(96 * 1024);
+    private final ChunkBatchWriter singleChunkWriter = new ChunkBatchWriter(16 * 1024);
     private final Set<Long> pendingQueue = new HashSet<>();
     private final Set<Long> syncedLoaded = new HashSet<>();
 
@@ -83,6 +84,7 @@ public final class LoadedChunkExtractor {
             Minecraft client,
             ClientLevel level,
             NativeBridge bridge,
+            WorldMapDiskStorage diskStorage,
             int playerChunkX,
             int playerChunkZ
     ) {
@@ -118,7 +120,7 @@ public final class LoadedChunkExtractor {
                 this.syncedLoaded.remove(nearest);
                 continue;
             }
-            encodeLoadedChunk(level, blockColors, chunk, dimId, cx, cz);
+            encodeLoadedChunk(level, blockColors, chunk, dimId, this.trackedDimensionKey, cx, cz, diskStorage);
             this.syncedLoaded.add(nearest);
         }
 
@@ -184,8 +186,10 @@ public final class LoadedChunkExtractor {
             BlockColors blockColors,
             LevelChunk chunk,
             int dimensionId,
+            String dimKey,
             int chunkX,
-            int chunkZ
+            int chunkZ,
+            WorldMapDiskStorage diskStorage
     ) {
         LevelChunkSection[] sections = chunk.getSections();
         List<SectionPayload> payloads = new ArrayList<>(sections.length);
@@ -212,6 +216,11 @@ public final class LoadedChunkExtractor {
         }
 
         this.batchWriter.addChunk(dimensionId, chunkX, chunkZ, payloads);
+        if (diskStorage != null && diskStorage.isOpen()) {
+            this.singleChunkWriter.reset();
+            this.singleChunkWriter.addChunk(dimensionId, chunkX, chunkZ, payloads);
+            diskStorage.recordChunk(dimKey, chunkX, chunkZ, this.singleChunkWriter.toByteArray());
+        }
     }
 
     private static SectionPayload encodeSection(
