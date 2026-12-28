@@ -1,4 +1,7 @@
 {
+  "modmenu.nameTranslation.rustmap": "RustMap",
+  "modmenu.summaryTranslation.rustmap": "Infinite 2D Seed Map Atlas powered by Rust.",
+  "modmenu.descriptionTranslation.rustmap": "Interactive infinite 2D Seed Map Atlas (±30,000,000) with exact vanilla 26.4.1 biomes, persistent explored chunks, vanilla structure icons & search, world spawn & death markers, and right-click teleport — powered by a native Rust core via Java FFM.",
   "key.category.rustmap.main": "RustMap",
   "key.rustmap.open_map": "Open World Map",
   "screen.rustmap.title": "RustMap",

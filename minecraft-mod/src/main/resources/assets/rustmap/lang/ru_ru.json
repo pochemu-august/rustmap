@@ -1,4 +1,7 @@
 {
+  "modmenu.nameTranslation.rustmap": "RustMap",
+  "modmenu.summaryTranslation.rustmap": "Бесконечный 2D-атлас мира по сиду на ядре Rust.",
+  "modmenu.descriptionTranslation.rustmap": "Интерактивный бесконечный 2D-атлас мира (±30 000 000) с точными ванильными биомами 26.4.1, сохранением исследованных чанков на диск, поиском структур с иконками, метками спавна и мест смерти, а также телепортом по ПКМ — на нативном ядре Rust через Java FFM.",
   "key.category.rustmap.main": "RustMap",
   "key.rustmap.open_map": "Открыть карту мира",
   "screen.rustmap.title": "RustMap",

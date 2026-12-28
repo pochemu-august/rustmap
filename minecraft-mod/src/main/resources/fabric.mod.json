@@ -2,8 +2,8 @@
 	"schemaVersion": 1,
 	"id": "rustmap",
 	"version": "${version}",
-	"name": "rustmap",
-	"description": "Interactive in-game 2D/3D world map powered by a native Rust engine via the Java FFM API.",
+	"name": "RustMap",
+	"description": "Infinite in-game 2D Seed Map Atlas (±30M) with exact vanilla biomes, explored chunk persistence, structure locator, and right-click teleport — powered by a native Rust core.",
 	"authors": [
 		"pochemu-august"
 	],
@@ -13,6 +13,7 @@
 		"issues": "https://github.com/pochemu-august/rustmap/issues"
 	},
 	"license": "MIT",
+	"icon": "assets/rustmap/icon.png",
 	"environment": "client",
 	"entrypoints": {
 		"client": [
@@ -24,5 +25,12 @@
 		"minecraft": "~26.4.1",
 		"java": ">=25",
 		"fabric-api": "*"
+	},
+	"custom": {
+		"modmenu": {
+			"links": {
+				"modmenu.github_releases": "https://github.com/pochemu-august/rustmap/releases"
+			}
+		}
 	}
 }
