@@ -62,9 +62,23 @@ public final class LoadedChunkExtractor {
 
     public void onChunkLoad(ClientLevel level, LevelChunk chunk) {
         ensureSameDimension(level);
+        int cx = chunk.getPos().x();
+        int cz = chunk.getPos().z();
         long packed = chunk.getPos().pack();
         this.syncedLoaded.remove(packed);
         this.pendingQueue.add(packed);
+        // Re-queue orthogonal neighbors if they were waiting for this chunk to complete 5x5 biome blend.
+        queueIfNotSynced(cx - 1, cz);
+        queueIfNotSynced(cx + 1, cz);
+        queueIfNotSynced(cx, cz - 1);
+        queueIfNotSynced(cx, cz + 1);
+    }
+
+    private void queueIfNotSynced(int cx, int cz) {
+        long p = ChunkPos.pack(cx, cz);
+        if (!this.syncedLoaded.contains(p)) {
+            this.pendingQueue.add(p);
+        }
     }
 
     public void onChunkUnload(ClientLevel level, LevelChunk chunk) {
@@ -111,7 +125,14 @@ public final class LoadedChunkExtractor {
         BlockColors blockColors = client.getBlockColors();
         this.batchWriter.reset();
 
-        while (this.batchWriter.chunkCount() < MAX_CHUNKS_PER_TICK && !this.pendingQueue.isEmpty()) {
+        int attempts = 0;
+        int maxAttempts = Math.min(this.pendingQueue.size(), MAX_CHUNKS_PER_TICK * 4);
+        List<Long> deferred = null;
+
+        while (this.batchWriter.chunkCount() < MAX_CHUNKS_PER_TICK
+                && !this.pendingQueue.isEmpty()
+                && attempts < maxAttempts) {
+            attempts++;
             long nearest = popNearestPending(playerChunkX, playerChunkZ);
             int cx = ChunkPos.getX(nearest);
             int cz = ChunkPos.getZ(nearest);
@@ -120,8 +141,21 @@ public final class LoadedChunkExtractor {
                 this.syncedLoaded.remove(nearest);
                 continue;
             }
+            // Wait until all 4 orthogonal neighbors are loaded so Minecraft's 5x5 biome blend
+            // produces seamless colors with zero 16-block chunk-border stripes.
+            if (!hasOrthogonalNeighbors(chunkSource, cx, cz)) {
+                if (deferred == null) {
+                    deferred = new ArrayList<>();
+                }
+                deferred.add(nearest);
+                continue;
+            }
             encodeLoadedChunk(level, blockColors, chunk, dimId, this.trackedDimensionKey, cx, cz, diskStorage);
             this.syncedLoaded.add(nearest);
+        }
+
+        if (deferred != null) {
+            this.pendingQueue.addAll(deferred);
         }
 
         if (this.batchWriter.chunkCount() == 0) {
@@ -156,6 +190,13 @@ public final class LoadedChunkExtractor {
                 }
             }
         }
+    }
+
+    private static boolean hasOrthogonalNeighbors(ClientChunkCache source, int cx, int cz) {
+        return source.getChunk(cx - 1, cz, ChunkStatus.FULL, false) != null
+                && source.getChunk(cx + 1, cz, ChunkStatus.FULL, false) != null
+                && source.getChunk(cx, cz - 1, ChunkStatus.FULL, false) != null
+                && source.getChunk(cx, cz + 1, ChunkStatus.FULL, false) != null;
     }
 
     private long popNearestPending(int centerX, int centerZ) {

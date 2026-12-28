@@ -197,8 +197,25 @@ impl WorldBiomeGenerator {
         self.sample_quart(dimension, block_x >> 2, block_z >> 2)
     }
 
+    /// Samples an Overworld biome at **block** coordinates `(block_x, block_z)` and an explicit
+    /// climate `depth` (e.g. `depth = 1.1` for `y = -51` where `deep_dark` / Ancient Cities spawn).
+    #[inline]
+    pub fn sample_overworld_block_at_depth(
+        &self,
+        block_x: i32,
+        block_z: i32,
+        depth: f32,
+    ) -> BiomeSample {
+        self.sample_overworld_quart_at_depth(block_x >> 2, block_z >> 2, depth)
+    }
+
     #[inline]
     fn sample_overworld_quart(&self, qx: i32, qz: i32) -> BiomeSample {
+        self.sample_overworld_quart_at_depth(qx, qz, 0.0)
+    }
+
+    #[inline]
+    fn sample_overworld_quart_at_depth(&self, qx: i32, qz: i32, depth: f32) -> BiomeSample {
         // Climate.Sampler evaluates density functions at block coordinates (QuartPos.toBlock(q) = q << 2).
         let bx = f64::from(qx << 2);
         let bz = f64::from(qz << 2);
@@ -222,7 +239,7 @@ impl WorldBiomeGenerator {
             quantize_coord(veg),
             quantize_coord(cont),
             quantize_coord(eros),
-            0, // surface depth = 0
+            quantize_coord(depth),
             quantize_coord(ridge),
             0, // offset target = 0
         ];

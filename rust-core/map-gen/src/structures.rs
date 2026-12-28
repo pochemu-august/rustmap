@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use map_core::Dimension;
 
-use crate::biome_colors::biome_name;
+use crate::biome_colors::{biome_name, is_water_biome};
 use crate::climate::WorldBiomeGenerator;
 use crate::rng::{LegacyRandom, McRandom};
 
@@ -452,15 +452,104 @@ fn evaluate_spec_region(
     }
     let bx = cx * 16 + 8;
     let bz = cz * 16 + 8;
-    let sample = biome_gen.sample_block(dimension, bx, bz);
-    if biome_allows_structure(spec.kind, biome_name(sample.biome_id)) {
-        Some(StructurePin {
-            block_x: bx,
-            block_z: bz,
-            kind: spec.kind,
-        })
-    } else {
-        None
+    if !structure_footprint_valid(biome_gen, dimension, spec.kind, bx, bz) {
+        return None;
+    }
+    Some(StructurePin {
+        block_x: bx,
+        block_z: bz,
+        kind: spec.kind,
+    })
+}
+
+/// Validates the center biome (and underground depth / structure footprint corners) so false
+/// positives on riverbanks, ocean coasts, biome edges, and non-`deep_dark` caves are filtered out.
+fn structure_footprint_valid(
+    biome_gen: &WorldBiomeGenerator,
+    dimension: Dimension,
+    kind: StructureKind,
+    bx: i32,
+    bz: i32,
+) -> bool {
+    if kind == StructureKind::AncientCity {
+        // Ancient Cities generate at y = -51 (climate depth ≈ 1.1) strictly in `deep_dark`.
+        let center = biome_name(
+            biome_gen
+                .sample_overworld_block_at_depth(bx, bz, 1.1)
+                .biome_id,
+        );
+        if center != "deep_dark" {
+            return false;
+        }
+        // Require surrounding deep_dark footprint (16-block radius) so tiny sculk pockets are ignored.
+        for (dx, dz) in [(-16, 0), (16, 0), (0, -16), (0, 16)] {
+            let nb = biome_name(
+                biome_gen
+                    .sample_overworld_block_at_depth(bx + dx, bz + dz, 1.1)
+                    .biome_id,
+            );
+            if nb != "deep_dark" {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    let center_sample = biome_gen.sample_block(dimension, bx, bz);
+    let center_name = biome_name(center_sample.biome_id);
+    if !biome_allows_structure(kind, center_name) {
+        return false;
+    }
+
+    // Footprint corner checks mirror vanilla SinglePieceStructure / OceanMonument / Mansion checks
+    // that abort generation when corners fall into rivers, oceans, or incompatible edge biomes.
+    match kind {
+        StructureKind::DesertPyramid => [(-10, -10), (10, -10), (-10, 10), (10, 10)]
+            .into_iter()
+            .all(|(dx, dz)| {
+                biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id) == "desert"
+            }),
+        StructureKind::JungleTemple => {
+            [(-8, -8), (8, -8), (-8, 8), (8, 8)]
+                .into_iter()
+                .all(|(dx, dz)| {
+                    matches!(
+                        biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
+                        "jungle" | "bamboo_jungle"
+                    )
+                })
+        }
+        StructureKind::SwampHut => {
+            [(-4, -4), (4, -4), (-4, 4), (4, 4)]
+                .into_iter()
+                .all(|(dx, dz)| {
+                    biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id)
+                        == "swamp"
+                })
+        }
+        StructureKind::OceanMonument => [(-16, -16), (16, -16), (-16, 16), (16, 16)]
+            .into_iter()
+            .all(|(dx, dz)| {
+                is_water_biome(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id)
+            }),
+        StructureKind::WoodlandMansion => [(-16, -16), (16, -16), (-16, 16), (16, 16)]
+            .into_iter()
+            .all(|(dx, dz)| {
+                matches!(
+                    biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
+                    "dark_forest" | "pale_garden"
+                )
+            }),
+        StructureKind::Village => {
+            [(-8, -8), (8, -8), (-8, 8), (8, 8)]
+                .into_iter()
+                .all(|(dx, dz)| {
+                    let s = biome_gen.sample_block(dimension, bx + dx, bz + dz);
+                    let n = biome_name(s.biome_id);
+                    !is_water_biome(s.biome_id) && !matches!(n, "swamp" | "mangrove_swamp")
+                })
+        }
+        _ => true,
     }
 }
 
@@ -650,11 +739,8 @@ fn biome_allows_structure(kind: StructureKind, bname: &str) -> bool {
             bname,
             "deep_ocean" | "deep_cold_ocean" | "deep_lukewarm_ocean" | "deep_frozen_ocean"
         ),
-        StructureKind::WoodlandMansion => bname == "dark_forest",
-        StructureKind::AncientCity => matches!(
-            bname,
-            "jagged_peaks" | "frozen_peaks" | "stony_peaks" | "snowy_slopes" | "grove"
-        ),
+        StructureKind::WoodlandMansion => matches!(bname, "dark_forest" | "pale_garden"),
+        StructureKind::AncientCity => bname == "deep_dark",
         StructureKind::EndCity => matches!(bname, "end_highlands" | "end_midlands"),
         StructureKind::NetherFortress | StructureKind::BastionRemnant => true,
     }
@@ -663,6 +749,137 @@ fn biome_allows_structure(kind: StructureKind, bname: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn potential_chunk_linear_and_triangular_are_exact_and_bounded() {
+        let village = OVERWORLD_SPECS[0];
+        let mansion = OVERWORLD_SPECS[6];
+        let seed = 123_456_789_i64;
+
+        // Deterministic linear placement across positive and negative regions.
+        for &(rx, rz) in &[(0, 0), (1, -2), (-3, 4), (-1, -1)] {
+            let (cx, cz) = potential_chunk(seed, rx, rz, village);
+            let ox = cx - rx * village.spacing;
+            let oz = cz - rz * village.spacing;
+            assert!((0..(village.spacing - village.separation)).contains(&ox));
+            assert!((0..(village.spacing - village.separation)).contains(&oz));
+            // Exact formula parity check.
+            let mut rng = region_rng(seed, rx, rz, village.salt);
+            let range = village.spacing - village.separation;
+            assert_eq!(cx, rx * village.spacing + rng.next_int_bound(range));
+            assert_eq!(cz, rz * village.spacing + rng.next_int_bound(range));
+        }
+
+        // Deterministic triangular placement check.
+        for &(rx, rz) in &[(0, 0), (-2, 1), (3, -1)] {
+            let (cx, cz) = potential_chunk(seed, rx, rz, mansion);
+            let mut rng = region_rng(seed, rx, rz, mansion.salt);
+            let range = mansion.spacing - mansion.separation;
+            let ex = (rng.next_int_bound(range) + rng.next_int_bound(range)) / 2;
+            let ez = (rng.next_int_bound(range) + rng.next_int_bound(range)) / 2;
+            assert_eq!(cx, rx * mansion.spacing + ex);
+            assert_eq!(cz, rz * mansion.spacing + ez);
+        }
+    }
+
+    #[test]
+    fn outpost_reducer_and_village_exclusion_zone_enforce_exact_boundaries() {
+        let seed = 6_682_983_256_739_105_679_i64;
+        // Outpost frequency=0.2 should accept ~20% of regions (neither 0% nor 100%).
+        let mut accepted = 0usize;
+        for rz in -5..5 {
+            for rx in -5..5 {
+                if legacy_pillager_outpost_reducer(seed, rx * 16, rz * 16) {
+                    accepted += 1;
+                }
+            }
+        }
+        assert!((5..=40).contains(&accepted), "accepted={accepted}");
+
+        // Village exclusion zone is strictly <= 10 chunks in Chebyshev distance.
+        // Pick a region whose village is well away from neighboring region villages.
+        let (vx, vz) = potential_chunk(seed, 0, 0, OVERWORLD_SPECS[0]);
+        assert!(is_near_village_candidate(seed, vx, vz));
+        assert!(is_near_village_candidate(seed, vx + 10, vz + 10));
+        assert!(is_near_village_candidate(seed, vx - 10, vz - 10));
+        // Check each axis at distance 11 when no neighboring region's village is within 10 chunks.
+        let (nx_pos, nz_pos) = potential_chunk(seed, 1, 0, OVERWORLD_SPECS[0]);
+        if (nx_pos - (vx + 11)).abs() > 10 || (nz_pos - vz).abs() > 10 {
+            assert!(!is_near_village_candidate(seed, vx + 11, vz));
+        }
+        let (nx_neg, nz_neg) = potential_chunk(seed, -1, 0, OVERWORLD_SPECS[0]);
+        if (nx_neg - (vx - 11)).abs() > 10 || (nz_neg - vz).abs() > 10 {
+            assert!(!is_near_village_candidate(seed, vx - 11, vz));
+        }
+        let (ny_pos_x, ny_pos_z) = potential_chunk(seed, 0, 1, OVERWORLD_SPECS[0]);
+        if (ny_pos_x - vx).abs() > 10 || (ny_pos_z - (vz + 11)).abs() > 10 {
+            assert!(!is_near_village_candidate(seed, vx, vz + 11));
+        }
+        let (ny_neg_x, ny_neg_z) = potential_chunk(seed, 0, -1, OVERWORLD_SPECS[0]);
+        if (ny_neg_x - vx).abs() > 10 || (ny_neg_z - (vz - 11)).abs() > 10 {
+            assert!(!is_near_village_candidate(seed, vx, vz - 11));
+        }
+    }
+
+    #[test]
+    fn biome_allows_structure_matches_vanilla_tags() {
+        assert!(biome_allows_structure(StructureKind::Village, "plains"));
+        assert!(!biome_allows_structure(StructureKind::Village, "forest"));
+        assert!(biome_allows_structure(
+            StructureKind::DesertPyramid,
+            "desert"
+        ));
+        assert!(!biome_allows_structure(
+            StructureKind::DesertPyramid,
+            "plains"
+        ));
+        assert!(biome_allows_structure(
+            StructureKind::JungleTemple,
+            "jungle"
+        ));
+        assert!(!biome_allows_structure(
+            StructureKind::JungleTemple,
+            "desert"
+        ));
+        assert!(biome_allows_structure(StructureKind::SwampHut, "swamp"));
+        assert!(!biome_allows_structure(StructureKind::SwampHut, "plains"));
+        assert!(biome_allows_structure(
+            StructureKind::OceanMonument,
+            "deep_ocean"
+        ));
+        assert!(!biome_allows_structure(
+            StructureKind::OceanMonument,
+            "ocean"
+        ));
+        assert!(biome_allows_structure(
+            StructureKind::WoodlandMansion,
+            "dark_forest"
+        ));
+        assert!(biome_allows_structure(
+            StructureKind::WoodlandMansion,
+            "pale_garden"
+        ));
+        assert!(!biome_allows_structure(
+            StructureKind::WoodlandMansion,
+            "forest"
+        ));
+        assert!(biome_allows_structure(
+            StructureKind::AncientCity,
+            "deep_dark"
+        ));
+        assert!(!biome_allows_structure(
+            StructureKind::AncientCity,
+            "jagged_peaks"
+        ));
+        assert!(biome_allows_structure(
+            StructureKind::EndCity,
+            "end_highlands"
+        ));
+        assert!(!biome_allows_structure(
+            StructureKind::EndCity,
+            "end_barrens"
+        ));
+    }
 
     #[test]
     fn finds_structures_fairly_and_nearest_across_dimensions() {
