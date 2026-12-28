@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-natives:
+    name: Build native core (${{ matrix.target_name }})
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target_name: windows-x86_64
+            lib_file: rustmap_native.dll
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            lib_file: librustmap_native.so
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+      - name: Build release cdylib
+        working-directory: rust-core
+        run: cargo build --release -p map-ffi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target_name }}
+          path: rust-core/target/release/${{ matrix.lib_file }}
+
+  package-and-release:
+    name: Package Mod & Publish GitHub Release
+    needs: build-natives
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Download native libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: natives-dist
+      - name: Stage multi-platform natives into resources
+        run: |
+          mkdir -p minecraft-mod/src/main/resources/natives/windows-x86_64
+          mkdir -p minecraft-mod/src/main/resources/natives/linux-x86_64
+          cp natives-dist/native-windows-x86_64/rustmap_native.dll minecraft-mod/src/main/resources/natives/windows-x86_64/
+          cp natives-dist/native-linux-x86_64/librustmap_native.so minecraft-mod/src/main/resources/natives/linux-x86_64/
+      - name: Build Fabric JAR
+        working-directory: minecraft-mod
+        run: |
+          chmod +x gradlew
+          ./gradlew build --no-daemon
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          JAR=$(ls minecraft-mod/build/libs/rustmap-*.jar | grep -v sources | head -n 1)
+          gh release create "$TAG" "$JAR" \
+            --title "RustMap $TAG" \
+            --generate-notes
