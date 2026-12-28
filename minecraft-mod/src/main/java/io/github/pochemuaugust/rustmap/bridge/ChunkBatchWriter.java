@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.bridge;
+package io.github.pochemuaugust.rustmap.bridge;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;

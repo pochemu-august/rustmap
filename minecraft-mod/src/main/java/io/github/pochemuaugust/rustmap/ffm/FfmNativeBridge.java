@@ -1,9 +1,9 @@
-package io.github.pochemuaugust.rustmap3d.ffm;
+package io.github.pochemuaugust.rustmap.ffm;
 
-import io.github.pochemuaugust.rustmap3d.bridge.CacheStats;
-import io.github.pochemuaugust.rustmap3d.bridge.NativeBridge;
-import io.github.pochemuaugust.rustmap3d.bridge.NativeBridgeException;
-import io.github.pochemuaugust.rustmap3d.bridge.PlayerInfo;
+import io.github.pochemuaugust.rustmap.bridge.CacheStats;
+import io.github.pochemuaugust.rustmap.bridge.NativeBridge;
+import io.github.pochemuaugust.rustmap.bridge.NativeBridgeException;
+import io.github.pochemuaugust.rustmap.bridge.PlayerInfo;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -57,7 +57,7 @@ public final class FfmNativeBridge implements NativeBridge {
             ValueLayout.JAVA_FLOAT.withName("pitch")
     );
 
-    /** Exact C layout of {@code Rm3dCacheStats} (48 bytes, 8-byte aligned, no padding). */
+    /** Exact C layout of {@code RmCacheStats} (48 bytes, 8-byte aligned, no padding). */
     private static final StructLayout CACHE_STATS_LAYOUT = MemoryLayout.structLayout(
             ValueLayout.JAVA_INT.withName("cached_chunks"),
             ValueLayout.JAVA_INT.withName("cached_tiles"),
@@ -65,7 +65,8 @@ public final class FfmNativeBridge implements NativeBridge {
             ValueLayout.JAVA_LONG.withName("tile_misses"),
             ValueLayout.JAVA_LONG.withName("tile_evictions"),
             ValueLayout.JAVA_LONG.withName("chunk_evictions"),
-            ValueLayout.JAVA_LONG.withName("reserved")
+            ValueLayout.JAVA_INT.withName("pending_tiles"),
+            ValueLayout.JAVA_INT.withName("reserved")
     );
 
     private static final long OFF_BLOCK_X = offset(PLAYER_INFO_LAYOUT, "block_x");
@@ -89,6 +90,7 @@ public final class FfmNativeBridge implements NativeBridge {
     private static final long OFF_CS_TILE_MISSES = offset(CACHE_STATS_LAYOUT, "tile_misses");
     private static final long OFF_CS_TILE_EVICTIONS = offset(CACHE_STATS_LAYOUT, "tile_evictions");
     private static final long OFF_CS_CHUNK_EVICTIONS = offset(CACHE_STATS_LAYOUT, "chunk_evictions");
+    private static final long OFF_CS_PENDING_TILES = offset(CACHE_STATS_LAYOUT, "pending_tiles");
 
     static {
         if (PLAYER_INFO_LAYOUT.byteSize() != 56L) {
@@ -140,16 +142,16 @@ public final class FfmNativeBridge implements NativeBridge {
             SymbolLookup lookup = LOADED_LIBRARIES.computeIfAbsent(
                     canonicalPath, FfmNativeBridge::loadLibraryGlobal);
 
-            this.fnAbiVersion = downcall(linker, lookup, "rm3d_abi_version",
+            this.fnAbiVersion = downcall(linker, lookup, "rm_abi_version",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT));
-            this.fnLiveObjects = downcall(linker, lookup, "rm3d_live_objects",
+            this.fnLiveObjects = downcall(linker, lookup, "rm_live_objects",
                     FunctionDescriptor.of(ValueLayout.JAVA_LONG));
-            MethodHandle fnContextNew = downcall(linker, lookup, "rm3d_context_new",
+            MethodHandle fnContextNew = downcall(linker, lookup, "rm_context_new",
                     FunctionDescriptor.of(ValueLayout.ADDRESS));
-            contextFreeHandle = downcall(linker, lookup, "rm3d_context_free",
+            contextFreeHandle = downcall(linker, lookup, "rm_context_free",
                     FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
             this.fnContextFree = contextFreeHandle;
-            this.fnPlayerUpdate = downcall(linker, lookup, "rm3d_player_update",
+            this.fnPlayerUpdate = downcall(linker, lookup, "rm_player_update",
                     FunctionDescriptor.of(
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
@@ -161,20 +163,20 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS
                     ));
-            this.fnDimensionFromKey = downcall(linker, lookup, "rm3d_dimension_from_key",
+            this.fnDimensionFromKey = downcall(linker, lookup, "rm_dimension_from_key",
                     FunctionDescriptor.of(
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
                             ValueLayout.JAVA_LONG
                     ));
-            this.fnSetWorldSeed = downcall(linker, lookup, "rm3d_set_world_seed",
+            this.fnSetWorldSeed = downcall(linker, lookup, "rm_set_world_seed",
                     FunctionDescriptor.of(
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
                             ValueLayout.JAVA_BYTE,
                             ValueLayout.JAVA_LONG
                     ));
-            this.fnSampleBiomeName = downcall(linker, lookup, "rm3d_sample_biome_name",
+            this.fnSampleBiomeName = downcall(linker, lookup, "rm_sample_biome_name",
                     FunctionDescriptor.of(
                             ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS,
@@ -182,7 +184,7 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT
                     ));
-            this.fnRender2dMap = downcall(linker, lookup, "rm3d_render_2d_map",
+            this.fnRender2dMap = downcall(linker, lookup, "rm_render_2d_map",
                     FunctionDescriptor.of(
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
@@ -196,15 +198,15 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.ADDRESS,
                             ValueLayout.JAVA_LONG
                     ));
-            this.fnContextDescribe = downcall(linker, lookup, "rm3d_context_describe",
+            this.fnContextDescribe = downcall(linker, lookup, "rm_context_describe",
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-            this.fnBytesPtr = downcall(linker, lookup, "rm3d_bytes_ptr",
+            this.fnBytesPtr = downcall(linker, lookup, "rm_bytes_ptr",
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-            this.fnBytesLen = downcall(linker, lookup, "rm3d_bytes_len",
+            this.fnBytesLen = downcall(linker, lookup, "rm_bytes_len",
                     FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
-            this.fnBytesFree = downcall(linker, lookup, "rm3d_bytes_free",
+            this.fnBytesFree = downcall(linker, lookup, "rm_bytes_free",
                     FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
-            this.fnIngestChunks = downcall(linker, lookup, "rm3d_ingest_chunks",
+            this.fnIngestChunks = downcall(linker, lookup, "rm_ingest_chunks",
                     FunctionDescriptor.of(
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
@@ -212,7 +214,7 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.JAVA_LONG,
                             ValueLayout.ADDRESS
                     ));
-            this.fnRemoveChunk = downcall(linker, lookup, "rm3d_remove_chunk",
+            this.fnRemoveChunk = downcall(linker, lookup, "rm_remove_chunk",
                     FunctionDescriptor.of(
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
@@ -220,13 +222,13 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT
                     ));
-            this.fnCacheStats = downcall(linker, lookup, "rm3d_cache_stats",
+            this.fnCacheStats = downcall(linker, lookup, "rm_cache_stats",
                     FunctionDescriptor.of(
                             ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS
                     ));
-            this.fnCacheClear = downcall(linker, lookup, "rm3d_cache_clear",
+            this.fnCacheClear = downcall(linker, lookup, "rm_cache_clear",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
 
             this.abiVersion = invokeAbiVersion(this.fnAbiVersion);
@@ -457,7 +459,8 @@ public final class FfmNativeBridge implements NativeBridge {
                 s.get(ValueLayout.JAVA_LONG, OFF_CS_TILE_HITS),
                 s.get(ValueLayout.JAVA_LONG, OFF_CS_TILE_MISSES),
                 s.get(ValueLayout.JAVA_LONG, OFF_CS_TILE_EVICTIONS),
-                s.get(ValueLayout.JAVA_LONG, OFF_CS_CHUNK_EVICTIONS)
+                s.get(ValueLayout.JAVA_LONG, OFF_CS_CHUNK_EVICTIONS),
+                s.get(ValueLayout.JAVA_INT, OFF_CS_PENDING_TILES)
         );
     }
 

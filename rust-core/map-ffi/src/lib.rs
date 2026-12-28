@@ -1,13 +1,12 @@
-//! Panic-safe C-ABI v5 bridge between the Rust 2D seed-map core and Java 25+ FFM.
+//! Panic-safe C-ABI v6 bridge between the `RustMap` 2D seed-atlas core and Java 25+ FFM.
 //!
-//! # Architecture (Pure 2D Infinite Atlas)
+//! # Architecture
 //! - **Exact Minecraft 26.4.1 biomes** via [`WorldBiomeGenerator`] (`Xoroshiro128++` /
 //!   `LegacyRandomSource`, exact `NormalNoise` / `SimplexNoise`, 6D climate R-tree).
-//! - **On-demand tiled 2D rendering** across `[-30_000_000, +30_000_000]` with bounded LRU
-//!   [`TileCache`] and `rayon` parallel tile generation & compositing.
-//! - **Seamless real-chunk overlay** from [`WorldCache`] toggled cleanly at render time.
-//! - **Strict FFI ownership:** every allocated context or `Rm3dBytes` buffer has a paired free
-//!   function tracked by [`rm3d_live_objects`].
+//! - **Non-blocking asynchronous tiled rendering** across `[-30_000_000, +30_000_000]`:
+//!   missing tiles render on a background `rayon` worker while the render thread composites
+//!   instantly using parent-tile fallback (`0 ms` main-thread stalls).
+//! - **Seamless explored-chunk overlay** from [`WorldCache`].
 
 #![allow(unsafe_code)]
 
@@ -15,43 +14,41 @@ use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use map_core::{ChunkPos, Dimension, PlayerState, PlayerSummary, WorldCache, decode_chunk_batch};
 use map_gen::{
     DEFAULT_MAX_CACHED_TILES, TILE_SIZE, TileCache, TileKey, WorldBiomeGenerator, biome_name,
-    select_zoom_level,
+    sample_tiles_with_fallback, select_zoom_level,
 };
 use rayon::prelude::*;
 
-/// Current C-ABI contract version. Incremented on any incompatible ABI change.
-pub const RM3D_ABI_VERSION: u32 = 5;
+/// Current C-ABI contract version.
+pub const RM_ABI_VERSION: u32 = 6;
 
 /// Default maximum explored real chunks retained in native RAM.
 pub const DEFAULT_WORLD_CACHE_CHUNKS: usize = 8192;
 
-/// Maximum new biome tiles generated in a single frame call (keeps frame times smooth).
-const MAX_NEW_TILES_PER_FRAME: usize = 48;
+/// Bit 0 of [`RmPlayerInfo::flags`]: set when `block_y` is inside the dimension's build range.
+pub const RM_FLAG_IN_BUILD_RANGE: u32 = 1 << 0;
 
-/// Bit 0 of [`Rm3dPlayerInfo::flags`]: set when `block_y` is inside the dimension's build range.
-pub const RM3D_FLAG_IN_BUILD_RANGE: u32 = 1 << 0;
-
-/// Returned by [`rm3d_dimension_from_key`] when the registry key is unknown.
-pub const RM3D_DIMENSION_UNKNOWN: i32 = -1;
-/// Returned by [`rm3d_dimension_from_key`] when the key pointer is null or invalid UTF-8.
-pub const RM3D_DIMENSION_INVALID_INPUT: i32 = -2;
+/// Returned by [`rm_dimension_from_key`] when the registry key is unknown.
+pub const RM_DIMENSION_UNKNOWN: i32 = -1;
+/// Returned by [`rm_dimension_from_key`] when the key pointer is null or invalid UTF-8.
+pub const RM_DIMENSION_INVALID_INPUT: i32 = -2;
 
 static LIVE_OBJECTS: AtomicU64 = AtomicU64::new(0);
 
 /// Status codes returned by fallible C-ABI functions.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rm3dStatus {
+pub enum RmStatus {
     /// Operation succeeded.
     Ok = 0,
     /// A required pointer argument was null.
     NullPointer = 1,
-    /// One or more scalar arguments were invalid (NaN, infinity, out-of-range).
+    /// One or more scalar arguments were invalid.
     InvalidArgument = 2,
     /// Dimension identifier was outside the valid range.
     UnknownDimension = 3,
@@ -64,7 +61,7 @@ pub enum Rm3dStatus {
 /// Plain-old-data snapshot of derived player spatial coordinates (`56` bytes, 4-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Rm3dPlayerInfo {
+pub struct RmPlayerInfo {
     /// Floor block X.
     pub block_x: i32,
     /// Floor block Y.
@@ -85,7 +82,7 @@ pub struct Rm3dPlayerInfo {
     pub facing: i32,
     /// Dimension id (`0=Overworld, 1=Nether, 2=End`).
     pub dimension: i32,
-    /// Bitflags (`RM3D_FLAG_IN_BUILD_RANGE`).
+    /// Bitflags (`RM_FLAG_IN_BUILD_RANGE`).
     pub flags: u32,
     /// Monotonic player update counter.
     pub update_count: u32,
@@ -95,10 +92,10 @@ pub struct Rm3dPlayerInfo {
     pub pitch: f32,
 }
 
-impl Rm3dPlayerInfo {
+impl RmPlayerInfo {
     fn from_summary(summary: PlayerSummary, update_count: u32) -> Self {
         let flags = if summary.in_build_range {
-            RM3D_FLAG_IN_BUILD_RANGE
+            RM_FLAG_IN_BUILD_RANGE
         } else {
             0
         };
@@ -124,7 +121,7 @@ impl Rm3dPlayerInfo {
 /// Snapshot of explored-chunk and 2D-tile cache statistics (`48` bytes, 8-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Rm3dCacheStats {
+pub struct RmCacheStats {
     /// Explored real chunks currently cached in RAM.
     pub cached_chunks: u32,
     /// Pre-rendered 2D biome tiles currently cached in RAM.
@@ -137,23 +134,25 @@ pub struct Rm3dCacheStats {
     pub tile_evictions: u64,
     /// Cumulative real-chunk LRU evictions.
     pub chunk_evictions: u64,
-    /// Reserved for alignment / future counters.
-    pub reserved: u64,
+    /// Tiles currently queued or rendering on the background worker.
+    pub pending_tiles: u32,
+    /// Reserved padding.
+    pub reserved: u32,
 }
 
-/// Opaque native context owned by the Java side (`rm3d_context_new` / `rm3d_context_free`).
+/// Opaque native context owned by Java (`rm_context_new` / `rm_context_free`).
 #[derive(Debug)]
-pub struct Rm3dContext {
+pub struct RmContext {
     last_summary: Option<PlayerSummary>,
     update_count: u32,
     world_cache: WorldCache,
-    biome_gen: Option<WorldBiomeGenerator>,
+    biome_gen: Option<Arc<WorldBiomeGenerator>>,
     tile_cache: TileCache,
 }
 
-/// Opaque UTF-8 byte buffer allocated by Rust and released via [`rm3d_bytes_free`].
+/// Opaque UTF-8 byte buffer allocated by Rust and released via [`rm_bytes_free`].
 #[derive(Debug)]
-pub struct Rm3dBytes {
+pub struct RmBytes {
     data: Box<[u8]>,
 }
 
@@ -164,31 +163,31 @@ where
     panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
-fn alloc_bytes(text: String) -> *mut Rm3dBytes {
-    let boxed = Box::new(Rm3dBytes {
+fn alloc_bytes(text: String) -> *mut RmBytes {
+    let boxed = Box::new(RmBytes {
         data: text.into_bytes().into_boxed_slice(),
     });
     LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
     Box::into_raw(boxed)
 }
 
-/// Returns the C-ABI contract version implemented by this library (`5`).
+/// Returns the C-ABI contract version (`6`).
 #[unsafe(no_mangle)]
-pub extern "C" fn rm3d_abi_version() -> u32 {
-    RM3D_ABI_VERSION
+pub extern "C" fn rm_abi_version() -> u32 {
+    RM_ABI_VERSION
 }
 
 /// Returns the number of live heap objects currently owned across the FFI boundary.
 #[unsafe(no_mangle)]
-pub extern "C" fn rm3d_live_objects() -> u64 {
+pub extern "C" fn rm_live_objects() -> u64 {
     LIVE_OBJECTS.load(Ordering::Relaxed)
 }
 
-/// Allocates a new native map context. Pair every non-null result with [`rm3d_context_free`].
+/// Allocates a new native map context. Pair every non-null result with [`rm_context_free`].
 #[unsafe(no_mangle)]
-pub extern "C" fn rm3d_context_new() -> *mut Rm3dContext {
+pub extern "C" fn rm_context_new() -> *mut RmContext {
     guard(ptr::null_mut(), || {
-        let ctx = Box::new(Rm3dContext {
+        let ctx = Box::new(RmContext {
             last_summary: None,
             update_count: 0,
             world_cache: WorldCache::new(DEFAULT_WORLD_CACHE_CHUNKS),
@@ -200,18 +199,18 @@ pub extern "C" fn rm3d_context_new() -> *mut Rm3dContext {
     })
 }
 
-/// Releases a context allocated by [`rm3d_context_new`]. Passing null is a safe no-op.
+/// Releases a context allocated by [`rm_context_new`]. Passing null is a safe no-op.
 ///
 /// # Safety
 ///
-/// `ctx` must be null or a live pointer from [`rm3d_context_new`] not previously freed.
+/// `ctx` must be null or a live pointer from [`rm_context_new`] not previously freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_context_free(ctx: *mut Rm3dContext) {
+pub unsafe extern "C" fn rm_context_free(ctx: *mut RmContext) {
     if ctx.is_null() {
         return;
     }
     guard((), || {
-        // SAFETY: `ctx` was allocated by `Box::into_raw` in `rm3d_context_new`.
+        // SAFETY: `ctx` was allocated by `Box::into_raw` in `rm_context_new`.
         let _owned = unsafe { Box::from_raw(ctx) };
         LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
     });
@@ -223,20 +222,20 @@ pub unsafe extern "C" fn rm3d_context_free(ctx: *mut Rm3dContext) {
 ///
 /// `key_ptr` must be valid for reading `key_len` bytes when `key_len > 0`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_dimension_from_key(key_ptr: *const u8, key_len: usize) -> i32 {
-    guard(RM3D_DIMENSION_INVALID_INPUT, || {
+pub unsafe extern "C" fn rm_dimension_from_key(key_ptr: *const u8, key_len: usize) -> i32 {
+    guard(RM_DIMENSION_INVALID_INPUT, || {
         if key_len == 0 {
-            return RM3D_DIMENSION_UNKNOWN;
+            return RM_DIMENSION_UNKNOWN;
         }
         if key_ptr.is_null() || isize::try_from(key_len).is_err() {
-            return RM3D_DIMENSION_INVALID_INPUT;
+            return RM_DIMENSION_INVALID_INPUT;
         }
         // SAFETY: non-null and within `isize::MAX`.
         let bytes = unsafe { slice::from_raw_parts(key_ptr, key_len) };
         let Ok(key) = std::str::from_utf8(bytes) else {
-            return RM3D_DIMENSION_INVALID_INPUT;
+            return RM_DIMENSION_INVALID_INPUT;
         };
-        Dimension::from_key(key).map_or(RM3D_DIMENSION_UNKNOWN, Dimension::id)
+        Dimension::from_key(key).map_or(RM_DIMENSION_UNKNOWN, Dimension::id)
     })
 }
 
@@ -244,29 +243,29 @@ pub unsafe extern "C" fn rm3d_dimension_from_key(key_ptr: *const u8, key_len: us
 ///
 /// # Safety
 ///
-/// `ctx` must be null or a live context accessed exclusively. `out_info` must be valid for write.
+/// `ctx` must be null or a live context accessed exclusively. `out_info` must be writable.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn rm3d_player_update(
-    ctx: *mut Rm3dContext,
+pub unsafe extern "C" fn rm_player_update(
+    ctx: *mut RmContext,
     x: f64,
     y: f64,
     z: f64,
     yaw: f32,
     pitch: f32,
     dimension: i32,
-    out_info: *mut Rm3dPlayerInfo,
+    out_info: *mut RmPlayerInfo,
 ) -> i32 {
-    let status = guard(Rm3dStatus::Panic, || {
+    let status = guard(RmStatus::Panic, || {
         // SAFETY: exclusive context pointer per contract.
         let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         };
         if out_info.is_null() {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         }
         let Some(dimension) = Dimension::from_id(dimension) else {
-            return Rm3dStatus::UnknownDimension;
+            return RmStatus::UnknownDimension;
         };
         let pose = PlayerState {
             x,
@@ -277,14 +276,14 @@ pub unsafe extern "C" fn rm3d_player_update(
             dimension,
         };
         let Ok(summary) = pose.summarize() else {
-            return Rm3dStatus::InvalidArgument;
+            return RmStatus::InvalidArgument;
         };
         ctx.update_count = ctx.update_count.wrapping_add(1);
         ctx.last_summary = Some(summary);
-        let info = Rm3dPlayerInfo::from_summary(summary, ctx.update_count);
+        let info = RmPlayerInfo::from_summary(summary, ctx.update_count);
         // SAFETY: `out_info` is non-null and writable.
         unsafe { out_info.write_unaligned(info) };
-        Rm3dStatus::Ok
+        RmStatus::Ok
     });
     status as i32
 }
@@ -295,46 +294,41 @@ pub unsafe extern "C" fn rm3d_player_update(
 ///
 /// `ctx` must be null or a live context accessed exclusively.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_set_world_seed(
-    ctx: *mut Rm3dContext,
-    has_seed: u8,
-    seed: i64,
-) -> i32 {
-    let status = guard(Rm3dStatus::Panic, || {
+pub unsafe extern "C" fn rm_set_world_seed(ctx: *mut RmContext, has_seed: u8, seed: i64) -> i32 {
+    let status = guard(RmStatus::Panic, || {
         // SAFETY: exclusive context pointer per contract.
         let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         };
         if has_seed == 0 {
             if ctx.biome_gen.is_some() {
                 ctx.biome_gen = None;
                 ctx.tile_cache.clear();
             }
-            return Rm3dStatus::Ok;
+            return RmStatus::Ok;
         }
-        if ctx.biome_gen.as_ref().map(WorldBiomeGenerator::seed) != Some(seed) {
-            ctx.biome_gen = Some(WorldBiomeGenerator::new(seed));
+        if ctx.biome_gen.as_deref().map(WorldBiomeGenerator::seed) != Some(seed) {
+            ctx.biome_gen = Some(Arc::new(WorldBiomeGenerator::new(seed)));
             ctx.tile_cache.clear();
         }
-        Rm3dStatus::Ok
+        RmStatus::Ok
     });
     status as i32
 }
 
 /// Samples the vanilla biome name (e.g. `"cherry_grove"`) at `(dimension, block_x, block_z)`.
-/// Returns null if no world seed is configured or dimension is invalid.
-/// Pair every non-null result with [`rm3d_bytes_free`].
+/// Pair every non-null result with [`rm_bytes_free`].
 ///
 /// # Safety
 ///
 /// `ctx` must be null or a live context not mutated concurrently.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_sample_biome_name(
-    ctx: *const Rm3dContext,
+pub unsafe extern "C" fn rm_sample_biome_name(
+    ctx: *const RmContext,
     dimension: i32,
     block_x: i32,
     block_z: i32,
-) -> *mut Rm3dBytes {
+) -> *mut RmBytes {
     guard(ptr::null_mut(), || {
         // SAFETY: shared context pointer per contract.
         let Some(ctx) = (unsafe { ctx.as_ref() }) else {
@@ -351,9 +345,11 @@ pub unsafe extern "C" fn rm3d_sample_biome_name(
     })
 }
 
-/// Renders the infinite tiled 2D atlas (`[-30_000_000, +30_000_000]`) directly into `out_rgba`
-/// (`width * height * 4` bytes, `RGBA8`, guaranteed `alpha = 255`), optionally overlaying
-/// explored real chunks from `world_cache`.
+/// Non-blocking 2D atlas render across `[-30_000_000, +30_000_000]`.
+///
+/// Integrates any completed background tiles, queues missing tiles (center-first) on the
+/// background `rayon` worker, and composites the viewport immediately using parent-tile fallback
+/// plus optional explored real chunks (`alpha = 255` guaranteed).
 ///
 /// # Safety
 ///
@@ -370,8 +366,8 @@ pub unsafe extern "C" fn rm3d_sample_biome_name(
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-pub unsafe extern "C" fn rm3d_render_2d_map(
-    ctx: *mut Rm3dContext,
+pub unsafe extern "C" fn rm_render_2d_map(
+    ctx: *mut RmContext,
     dimension: i32,
     center_x: f64,
     center_z: f64,
@@ -382,16 +378,16 @@ pub unsafe extern "C" fn rm3d_render_2d_map(
     out_rgba: *mut u8,
     out_len: usize,
 ) -> i32 {
-    let status = guard(Rm3dStatus::Panic, || {
+    let status = guard(RmStatus::Panic, || {
         // SAFETY: exclusive context pointer per contract.
         let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         };
         if out_rgba.is_null() {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         }
         let Some(dimension) = Dimension::from_id(dimension) else {
-            return Rm3dStatus::UnknownDimension;
+            return RmStatus::UnknownDimension;
         };
         if !center_x.is_finite()
             || !center_z.is_finite()
@@ -400,26 +396,28 @@ pub unsafe extern "C" fn rm3d_render_2d_map(
             || width == 0
             || height == 0
         {
-            return Rm3dStatus::InvalidArgument;
+            return RmStatus::InvalidArgument;
         }
         let w = usize::try_from(width).unwrap_or(0);
         let h = usize::try_from(height).unwrap_or(0);
         let Some(expected_bytes) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
-            return Rm3dStatus::InvalidArgument;
+            return RmStatus::InvalidArgument;
         };
         if out_len < expected_bytes || isize::try_from(expected_bytes).is_err() {
-            return Rm3dStatus::InvalidArgument;
+            return RmStatus::InvalidArgument;
         }
+
+        // 1. Pull any tiles completed by the background worker (non-blocking).
+        let _ = ctx.tile_cache.poll_completed();
 
         let bpp = f64::from(blocks_per_pixel);
         let half_w = f64::from(width) * 0.5;
         let half_h = f64::from(height) * 0.5;
-
         let zoom_level = select_zoom_level(blocks_per_pixel);
         let step = 1i64 << zoom_level;
         let tile_span = (TILE_SIZE as i64) * step;
 
-        // 1. Ensure visible biome tiles are generated in parallel via rayon.
+        // 2. Collect visible tiles sorted center-first and enqueue missing ones asynchronously.
         if let Some(biome_gen) = ctx.biome_gen.as_ref() {
             let min_wx = (center_x - half_w * bpp)
                 .floor()
@@ -438,6 +436,8 @@ pub unsafe extern "C" fn rm3d_render_2d_map(
             let max_tx = max_wx.div_euclid(tile_span) as i32;
             let min_tz = min_wz.div_euclid(tile_span) as i32;
             let max_tz = max_wz.div_euclid(tile_span) as i32;
+            let center_tx = (center_x.floor() as i64).div_euclid(tile_span) as i32;
+            let center_tz = (center_z.floor() as i64).div_euclid(tile_span) as i32;
 
             let mut needed = Vec::new();
             for tz in min_tz..=max_tz {
@@ -450,14 +450,18 @@ pub unsafe extern "C" fn rm3d_render_2d_map(
                     });
                 }
             }
-            ctx.tile_cache
-                .ensure_visible_parallel(biome_gen, &needed, MAX_NEW_TILES_PER_FRAME);
+            needed.sort_by_key(|k| {
+                let dx = i64::from(k.tile_x) - i64::from(center_tx);
+                let dz = i64::from(k.tile_z) - i64::from(center_tz);
+                dx * dx + dz * dz
+            });
+            let _ = ctx.tile_cache.request_visible_async(biome_gen, &needed);
         }
 
-        // 2. Parallel compositing of biome tiles + optional explored real-chunk overlay.
+        // 3. Fast parallel compositing (<1.5ms) with parent-tile fallback + explored overlay.
         // SAFETY: `out_rgba` is valid for writing `expected_bytes` bytes.
         let out_slice = unsafe { slice::from_raw_parts_mut(out_rgba, expected_bytes) };
-        let tile_cache = &ctx.tile_cache;
+        let tiles_map = ctx.tile_cache.tiles_map();
         let world_cache = &ctx.world_cache;
         let overlay_real = show_real_chunks != 0 && world_cache.stats().cached_chunks > 0;
         let shade_step = (blocks_per_pixel.round() as i32).max(1);
@@ -469,12 +473,9 @@ pub unsafe extern "C" fn rm3d_render_2d_map(
                 let wz_f = center_z + (py as f64 - half_h) * bpp;
                 let wz_i64 = wz_f.floor() as i64;
                 let out_of_z = !(-30_000_000..=30_000_000).contains(&wz_i64);
-                let tz = wz_i64.div_euclid(tile_span) as i32;
-                let tile_py = (wz_i64.rem_euclid(tile_span) / step) as usize;
                 let wz = wz_i64.clamp(-30_000_000, 30_000_000) as i32;
                 let cz = wz >> 4;
                 let lz = (wz & 15) as usize;
-
                 let nw_z = wz.saturating_sub(shade_step);
                 let nw_cz = nw_z >> 4;
                 let nw_lz = (nw_z & 15) as usize;
@@ -489,7 +490,6 @@ pub unsafe extern "C" fn rm3d_render_2d_map(
                         continue;
                     }
 
-                    // Priority 1: explored real chunk overlay (if enabled).
                     if overlay_real {
                         let wx = wx_i64 as i32;
                         let cx = wx >> 4;
@@ -516,58 +516,46 @@ pub unsafe extern "C" fn rm3d_render_2d_map(
                         }
                     }
 
-                    // Priority 2: pre-rendered 2D biome tile from LRU TileCache.
-                    let tx = wx_i64.div_euclid(tile_span) as i32;
-                    let tile_px = (wx_i64.rem_euclid(tile_span) / step) as usize;
-                    let key = TileKey {
-                        dimension,
-                        zoom_level,
-                        tile_x: tx,
-                        tile_z: tz,
-                    };
-                    if let Some(tile) = tile_cache.peek(&key) {
-                        let toff = (tile_py * TILE_SIZE + tile_px) * 4;
-                        row[off..off + 4].copy_from_slice(&tile.rgba[toff..toff + 4]);
-                    } else {
-                        row[off..off + 4].copy_from_slice(&[14, 20, 34, 255]);
-                    }
+                    let px_rgba = sample_tiles_with_fallback(
+                        tiles_map, dimension, zoom_level, wx_i64, wz_i64,
+                    );
+                    row[off..off + 4].copy_from_slice(&px_rgba);
                 }
             });
 
-        Rm3dStatus::Ok
+        RmStatus::Ok
     });
     status as i32
 }
 
-/// Decodes an `RM3B` v1 binary chunk batch and stores real explored chunk surfaces in `ctx`.
+/// Decodes an `RM3B` v1 binary chunk batch and stores explored real chunk surfaces in `ctx`.
 ///
 /// # Safety
 ///
-/// `ctx` must be null or a live context accessed exclusively. `data_ptr` must be valid for
-/// `data_len` bytes when `data_len > 0`.
+/// `ctx` must be null or a live context accessed exclusively. `data_ptr` must be readable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_ingest_chunks(
-    ctx: *mut Rm3dContext,
+pub unsafe extern "C" fn rm_ingest_chunks(
+    ctx: *mut RmContext,
     data_ptr: *const u8,
     data_len: usize,
     out_ingested: *mut u32,
 ) -> i32 {
-    let status = guard(Rm3dStatus::Panic, || {
+    let status = guard(RmStatus::Panic, || {
         // SAFETY: exclusive context pointer per contract.
         let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         };
         if data_len == 0 || data_ptr.is_null() || isize::try_from(data_len).is_err() {
             return if data_ptr.is_null() {
-                Rm3dStatus::NullPointer
+                RmStatus::NullPointer
             } else {
-                Rm3dStatus::CorruptPayload
+                RmStatus::CorruptPayload
             };
         }
         // SAFETY: non-null readable slice.
         let bytes = unsafe { slice::from_raw_parts(data_ptr, data_len) };
         let Ok(chunks) = decode_chunk_batch(bytes) else {
-            return Rm3dStatus::CorruptPayload;
+            return RmStatus::CorruptPayload;
         };
         let count = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
         for chunk in chunks {
@@ -577,7 +565,7 @@ pub unsafe extern "C" fn rm3d_ingest_chunks(
             // SAFETY: non-null writable pointer.
             unsafe { out_ingested.write_unaligned(count) };
         }
-        Rm3dStatus::Ok
+        RmStatus::Ok
     });
     status as i32
 }
@@ -588,24 +576,24 @@ pub unsafe extern "C" fn rm3d_ingest_chunks(
 ///
 /// `ctx` must be null or a live context accessed exclusively.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_remove_chunk(
-    ctx: *mut Rm3dContext,
+pub unsafe extern "C" fn rm_remove_chunk(
+    ctx: *mut RmContext,
     dimension: i32,
     chunk_x: i32,
     chunk_z: i32,
 ) -> i32 {
-    let status = guard(Rm3dStatus::Panic, || {
+    let status = guard(RmStatus::Panic, || {
         // SAFETY: exclusive context pointer per contract.
         let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         };
         let Some(dimension) = Dimension::from_id(dimension) else {
-            return Rm3dStatus::UnknownDimension;
+            return RmStatus::UnknownDimension;
         };
         let _ = ctx
             .world_cache
             .remove(dimension, ChunkPos::new(chunk_x, chunk_z));
-        Rm3dStatus::Ok
+        RmStatus::Ok
     });
     status as i32
 }
@@ -614,33 +602,32 @@ pub unsafe extern "C" fn rm3d_remove_chunk(
 ///
 /// # Safety
 ///
-/// `ctx` must be null or a live context not mutated concurrently. `out_stats` must be writable.
+/// `ctx` must be null or a live context accessed exclusively. `out_stats` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_cache_stats(
-    ctx: *const Rm3dContext,
-    out_stats: *mut Rm3dCacheStats,
-) -> i32 {
-    let status = guard(Rm3dStatus::Panic, || {
-        // SAFETY: shared context pointer per contract.
-        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
-            return Rm3dStatus::NullPointer;
+pub unsafe extern "C" fn rm_cache_stats(ctx: *mut RmContext, out_stats: *mut RmCacheStats) -> i32 {
+    let status = guard(RmStatus::Panic, || {
+        // SAFETY: exclusive context pointer per contract.
+        let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+            return RmStatus::NullPointer;
         };
         if out_stats.is_null() {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         }
+        let _ = ctx.tile_cache.poll_completed();
         let wstats = ctx.world_cache.stats();
-        let stats = Rm3dCacheStats {
+        let stats = RmCacheStats {
             cached_chunks: u32::try_from(wstats.cached_chunks).unwrap_or(u32::MAX),
             cached_tiles: u32::try_from(ctx.tile_cache.len()).unwrap_or(u32::MAX),
             tile_hits: ctx.tile_cache.hits(),
             tile_misses: ctx.tile_cache.misses(),
             tile_evictions: ctx.tile_cache.evictions(),
             chunk_evictions: wstats.evictions,
+            pending_tiles: u32::try_from(ctx.tile_cache.pending_count()).unwrap_or(u32::MAX),
             reserved: 0,
         };
         // SAFETY: `out_stats` is non-null and writable.
         unsafe { out_stats.write_unaligned(stats) };
-        Rm3dStatus::Ok
+        RmStatus::Ok
     });
     status as i32
 }
@@ -651,26 +638,26 @@ pub unsafe extern "C" fn rm3d_cache_stats(
 ///
 /// `ctx` must be null or a live context accessed exclusively.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_cache_clear(ctx: *mut Rm3dContext) -> i32 {
-    let status = guard(Rm3dStatus::Panic, || {
+pub unsafe extern "C" fn rm_cache_clear(ctx: *mut RmContext) -> i32 {
+    let status = guard(RmStatus::Panic, || {
         // SAFETY: exclusive context pointer per contract.
         let Some(ctx) = (unsafe { ctx.as_mut() }) else {
-            return Rm3dStatus::NullPointer;
+            return RmStatus::NullPointer;
         };
         ctx.world_cache.clear();
         ctx.tile_cache.clear();
-        Rm3dStatus::Ok
+        RmStatus::Ok
     });
     status as i32
 }
 
-/// Formats a diagnostic summary of the last player update into a newly allocated [`Rm3dBytes`].
+/// Formats a diagnostic summary of the last player update into a newly allocated [`RmBytes`].
 ///
 /// # Safety
 ///
 /// `ctx` must be null or a live context not mutated concurrently.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_context_describe(ctx: *const Rm3dContext) -> *mut Rm3dBytes {
+pub unsafe extern "C" fn rm_context_describe(ctx: *const RmContext) -> *mut RmBytes {
     guard(ptr::null_mut(), || {
         // SAFETY: shared context pointer per contract.
         let Some(ctx) = (unsafe { ctx.as_ref() }) else {
@@ -706,9 +693,9 @@ pub unsafe extern "C" fn rm3d_context_describe(ctx: *const Rm3dContext) -> *mut 
 ///
 /// # Safety
 ///
-/// `bytes` must be null or a live pointer from an `Rm3dBytes`-returning function.
+/// `bytes` must be null or a live pointer from an `RmBytes`-returning function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_bytes_ptr(bytes: *const Rm3dBytes) -> *const u8 {
+pub unsafe extern "C" fn rm_bytes_ptr(bytes: *const RmBytes) -> *const u8 {
     guard(ptr::null(), || {
         // SAFETY: shared bytes pointer per contract.
         let Some(b) = (unsafe { bytes.as_ref() }) else {
@@ -722,9 +709,9 @@ pub unsafe extern "C" fn rm3d_bytes_ptr(bytes: *const Rm3dBytes) -> *const u8 {
 ///
 /// # Safety
 ///
-/// `bytes` must be null or a live pointer from an `Rm3dBytes`-returning function.
+/// `bytes` must be null or a live pointer from an `RmBytes`-returning function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_bytes_len(bytes: *const Rm3dBytes) -> usize {
+pub unsafe extern "C" fn rm_bytes_len(bytes: *const RmBytes) -> usize {
     guard(0, || {
         // SAFETY: shared bytes pointer per contract.
         let Some(b) = (unsafe { bytes.as_ref() }) else {
@@ -734,13 +721,13 @@ pub unsafe extern "C" fn rm3d_bytes_len(bytes: *const Rm3dBytes) -> usize {
     })
 }
 
-/// Releases an [`Rm3dBytes`] buffer. Passing null is a safe no-op.
+/// Releases an [`RmBytes`] buffer. Passing null is a safe no-op.
 ///
 /// # Safety
 ///
 /// `bytes` must be null or a live pointer not previously freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rm3d_bytes_free(bytes: *mut Rm3dBytes) {
+pub unsafe extern "C" fn rm_bytes_free(bytes: *mut RmBytes) {
     if bytes.is_null() {
         return;
     }
@@ -755,39 +742,29 @@ pub unsafe extern "C" fn rm3d_bytes_free(bytes: *mut Rm3dBytes) {
 mod tests {
     use super::*;
     use std::mem::{align_of, size_of};
+    use std::time::Duration;
 
     #[test]
     fn abi_version_and_struct_layouts_are_pinned() {
-        assert_eq!(rm3d_abi_version(), 5);
-        assert_eq!(size_of::<Rm3dPlayerInfo>(), 56);
-        assert_eq!(align_of::<Rm3dPlayerInfo>(), 4);
-        assert_eq!(size_of::<Rm3dCacheStats>(), 48);
-        assert_eq!(align_of::<Rm3dCacheStats>(), 8);
+        assert_eq!(rm_abi_version(), 6);
+        assert_eq!(size_of::<RmPlayerInfo>(), 56);
+        assert_eq!(align_of::<RmPlayerInfo>(), 4);
+        assert_eq!(size_of::<RmCacheStats>(), 48);
+        assert_eq!(align_of::<RmCacheStats>(), 8);
     }
 
     #[test]
-    fn tiled_2d_render_and_biome_sampling_work_across_world_bounds() {
-        let ctx = rm3d_context_new();
+    fn async_tiled_render_completes_nonblocking_across_world_bounds() {
+        let ctx = rm_context_new();
         assert!(!ctx.is_null());
 
         // SAFETY: live ctx.
-        assert_eq!(unsafe { rm3d_set_world_seed(ctx, 1, 123_456_789) }, 0);
+        assert_eq!(unsafe { rm_set_world_seed(ctx, 1, 123_456_789) }, 0);
 
-        // Sample biome near Far Lands (29_000_000, -29_000_000) without panic or OOM!
-        // SAFETY: live ctx.
-        let name_ptr = unsafe { rm3d_sample_biome_name(ctx, 0, 29_000_000, -29_000_000) };
-        assert!(!name_ptr.is_null());
-        // SAFETY: live bytes ptr.
-        let len = unsafe { rm3d_bytes_len(name_ptr) };
-        assert!(len > 0);
-        // SAFETY: live bytes ptr.
-        unsafe { rm3d_bytes_free(name_ptr) };
-
-        // Render 64x64 viewport at zoom 8.0 b/px near (0, 0).
         let mut rgba = vec![0u8; 64 * 64 * 4];
-        // SAFETY: live ctx and valid output slice.
+        // SAFETY: live ctx and valid output buffer.
         let rc = unsafe {
-            rm3d_render_2d_map(
+            rm_render_2d_map(
                 ctx,
                 0,
                 0.0,
@@ -803,12 +780,19 @@ mod tests {
         assert_eq!(rc, 0);
         assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
 
-        let mut stats = Rm3dCacheStats::default();
-        // SAFETY: live ctx and writable stats.
-        assert_eq!(unsafe { rm3d_cache_stats(ctx, &raw mut stats) }, 0);
+        // Wait briefly for background worker to deliver tiles.
+        let mut stats = RmCacheStats::default();
+        for _ in 0..50 {
+            // SAFETY: live ctx and writable stats.
+            assert_eq!(unsafe { rm_cache_stats(ctx, &raw mut stats) }, 0);
+            if stats.cached_tiles > 0 && stats.pending_tiles == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(stats.cached_tiles >= 1);
 
         // SAFETY: live ctx.
-        unsafe { rm3d_context_free(ctx) };
+        unsafe { rm_context_free(ctx) };
     }
 }

@@ -1,9 +1,7 @@
-//! Core data structures for RustMap3D.
+//! Core data structures for `RustMap`.
 //!
-//! This crate is pure, safe Rust with no I/O. It defines the shared vocabulary used by
-//! the generator (`map-gen`), the mesher (`map-mesh`) and the C-ABI bridge (`map-ffi`):
-//! world coordinates, dimensions, player state, compact paletted chunk sections, binary
-//! batch wire encoding, top-surface extraction, and bounded LRU caching.
+//! Pure, safe Rust with no I/O. Defines world coordinates, dimensions, player state, compact
+//! paletted chunk sections, binary batch wire encoding, top-surface extraction, and LRU caching.
 
 pub mod cache;
 pub mod chunk;

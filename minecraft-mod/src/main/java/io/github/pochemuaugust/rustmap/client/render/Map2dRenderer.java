@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.client.render;
+package io.github.pochemuaugust.rustmap.client.render;
 
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -10,7 +10,8 @@ import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
-import io.github.pochemuaugust.rustmap3d.bridge.NativeBridge;
+import io.github.pochemuaugust.rustmap.bridge.CacheStats;
+import io.github.pochemuaugust.rustmap.bridge.NativeBridge;
 import java.nio.ByteBuffer;
 import java.util.OptionalDouble;
 import net.fabricmc.api.EnvType;
@@ -35,7 +36,7 @@ import net.minecraft.resources.Identifier;
 public final class Map2dRenderer implements AutoCloseable {
     private static final int MAX_TEXTURE_DIM = 960;
     private static final Identifier TEXTURE_ID =
-            Identifier.fromNamespaceAndPath("rustmap3d", "dynamic/map_2d");
+            Identifier.fromNamespaceAndPath("rustmap", "dynamic/map_2d");
 
     private NativeImage image;
     private GpuTexture texture;
@@ -44,6 +45,19 @@ public final class Map2dRenderer implements AutoCloseable {
     private int texWidth;
     private int texHeight;
     private boolean registeredInManager;
+
+    // Frame dirty-check state: skip redundant CPU render + GPU texture upload when map is static.
+    private boolean hasRenderedFrame;
+    private int lastDimId = Integer.MIN_VALUE;
+    private double lastCenterX = Double.NaN;
+    private double lastCenterZ = Double.NaN;
+    private float lastTexBpp = Float.NaN;
+    private boolean lastShowReal;
+    private double lastPlayerX = Double.NaN;
+    private double lastPlayerZ = Double.NaN;
+    private float lastPlayerYaw = Float.NaN;
+    private int lastCachedChunks = -1;
+    private int lastCachedTiles = -1;
 
     /**
      * Renders the infinite 2D biome atlas + optional real-chunk overlay + rotated vector player
@@ -82,26 +96,55 @@ public final class Map2dRenderer implements AutoCloseable {
         double texToGui = (double) safeGuiH / this.texHeight;
         float texBpp = (float) Math.max(0.05, camera.blocksPerPixel() * texToGui);
 
-        ByteBuffer pixelBytes = this.image.getPixelBytes();
-        pixelBytes.clear();
-        bridge.render2dMap(
-                dimensionId,
-                camera.centerX(),
-                camera.centerZ(),
-                texBpp,
-                this.texWidth,
-                this.texHeight,
-                showRealChunks,
-                pixelBytes
-        );
+        CacheStats stats = bridge.cacheStats();
+        boolean needsRedraw = !this.hasRenderedFrame
+                || stats.pendingTiles() > 0
+                || dimensionId != this.lastDimId
+                || Double.compare(camera.centerX(), this.lastCenterX) != 0
+                || Double.compare(camera.centerZ(), this.lastCenterZ) != 0
+                || Float.compare(texBpp, this.lastTexBpp) != 0
+                || showRealChunks != this.lastShowReal
+                || Math.abs(playerX - this.lastPlayerX) > 0.05
+                || Math.abs(playerZ - this.lastPlayerZ) > 0.05
+                || Math.abs(playerYawDeg - this.lastPlayerYaw) > 0.25f
+                || stats.cachedChunks() != this.lastCachedChunks
+                || stats.cachedTiles() != this.lastCachedTiles;
 
-        // Draw crisp anti-aliased vector player chevron in constant texture-pixel size.
-        double playerTexX = this.texWidth * 0.5 + (playerX - camera.centerX()) / texBpp;
-        double playerTexY = this.texHeight * 0.5 + (playerZ - camera.centerZ()) / texBpp;
-        drawVectorPlayerArrow(pixelBytes, this.texWidth, this.texHeight, playerTexX, playerTexY, playerYawDeg);
+        if (needsRedraw) {
+            ByteBuffer pixelBytes = this.image.getPixelBytes();
+            pixelBytes.clear();
+            bridge.render2dMap(
+                    dimensionId,
+                    camera.centerX(),
+                    camera.centerZ(),
+                    texBpp,
+                    this.texWidth,
+                    this.texHeight,
+                    showRealChunks,
+                    pixelBytes
+            );
 
-        CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
-        this.image.writeToGpuTexture(encoder, this.texture);
+            // Draw crisp anti-aliased vector player chevron in constant texture-pixel size.
+            double playerTexX = this.texWidth * 0.5 + (playerX - camera.centerX()) / texBpp;
+            double playerTexY = this.texHeight * 0.5 + (playerZ - camera.centerZ()) / texBpp;
+            drawVectorPlayerArrow(pixelBytes, this.texWidth, this.texHeight, playerTexX, playerTexY, playerYawDeg);
+
+            CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
+            this.image.writeToGpuTexture(encoder, this.texture);
+
+            CacheStats postStats = bridge.cacheStats();
+            this.hasRenderedFrame = true;
+            this.lastDimId = dimensionId;
+            this.lastCenterX = camera.centerX();
+            this.lastCenterZ = camera.centerZ();
+            this.lastTexBpp = texBpp;
+            this.lastShowReal = showRealChunks;
+            this.lastPlayerX = playerX;
+            this.lastPlayerZ = playerZ;
+            this.lastPlayerYaw = playerYawDeg;
+            this.lastCachedChunks = postStats.cachedChunks();
+            this.lastCachedTiles = postStats.cachedTiles();
+        }
 
         // NOTE: GuiGraphicsExtractor.blit parameter order is (x0, y0, x1, y1, u0, u1, v0, v1).
         guiGraphics.blit(
@@ -314,7 +357,7 @@ public final class Map2dRenderer implements AutoCloseable {
         this.texHeight = height;
         this.image = new NativeImage(NativeImage.Format.RGBA, width, height, false);
         this.texture = device.createTexture(
-                "rustmap3d_2d_map",
+                "rustmap_2d_map",
                 GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING,
                 GpuFormat.RGBA8_UNORM,
                 width,
@@ -356,6 +399,7 @@ public final class Map2dRenderer implements AutoCloseable {
         }
         this.texWidth = 0;
         this.texHeight = 0;
+        this.hasRenderedFrame = false;
     }
 
     @Override

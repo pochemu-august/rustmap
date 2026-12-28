@@ -1,32 +1,31 @@
-# RustMap Atlas (RustMap3D)
+# RustMap
 
 > **Языки:** [English](README.md) | Русский
 
-**RustMap Atlas** — клиентский мод для **Minecraft 26.4.1 (Fabric)**, отображающий интерактивный бесконечный **2D-атлас мира по сиду** до границ **±30 000 000** блоков (по принципу **Chunkbase Seed Map** прямо внутри игры) с плавным наложением реально исследованных чанков поверх.
+**RustMap** — клиентский мод для **Minecraft 26.4.1 (Fabric)**, отображающий интерактивный бесконечный **2D-атлас мира по сиду** до границ **±30 000 000** блоков (по принципу Chunkbase Seed Map прямо внутри игры) с плавным наложением реально исследованных чанков поверх.
 
-Все тяжёлые вычисления — точная ванильная математика биомов Minecraft 26.4.1, многопоточный (`rayon`) рендер тайлов, LRU-кэш тайлов и декодирование чанков — вынесены в нативное ядро на **Rust**, связанное с JVM через **Java 25+ Foreign Function & Memory (FFM) API**.
+Все тяжёлые вычисления — точная ванильная математика биомов Minecraft 26.4.1, неблокирующий фоновый рендер тайлов на `rayon`, LRU-кэш тайлов и декодирование чанков — вынесены в нативное ядро на **Rust**, связанное с JVM через **Java 25+ Foreign Function & Memory (FFM) API**.
 
 ---
 
 ## Ключевые возможности
 
 - **Точная ванильная математика биомов Minecraft 26.4.1 (Rust):**
-  - Точные `Xoroshiro128++` (с MD5 `RandomSupport`), 48-битный `LegacyRandomSource`, `NormalNoise` формата 26.4.1 (`base_octave` / `base_amplitude` / `amplitude_modifiers`), `PerlinNoise` и `SimplexNoise`.
-  - Точный 6-мерный `Climate R-tree` (`OverworldBiomeBuilder` + `Preset.NETHER`, все 62 ванильных биома 26.4.1, включая `pale_garden` и `dappled_forest`) и `TheEndBiomeSource`.
-  - Точность подтверждена автоматическим тестом `VanillaBiomeParityTest`, который сверяет биомы Rust напрямую с реальным `RandomState` и `Climate.Sampler` Minecraft 26.4.1 по Overworld, Nether и The End.
-  - Контрастная палитра биомов в стиле Chunkbase с лёгкой рельефной светотенью и подчёркиванием границ биомов.
-- **Бесконечный тайловый 2D-атлас (±30 000 000):**
-  - Без фиксированного радиуса предгенерации и раздувания RAM: Rust через `rayon` генерирует on-demand только видимые тайлы `128×128` на нужном уровне масштаба (`1`..`64` блоков/пиксель) и хранит их в ограниченном LRU-кэше.
-  - Плавный зум и перемещение от отдельных блоков до обзора на десятки тысяч блоков вплоть до границ мира.
+  - Точные `Xoroshiro128++` (RFC 1321 MD5 `RandomSupport`), 48-битный `LegacyRandomSource`, `NormalNoise` формата 26.4.1 + legacy Nether FBM, `PerlinNoise` и `SimplexNoise`.
+  - Точный 6-мерный `Climate R-tree` (`OverworldBiomeBuilder` + `Preset.NETHER`, все 62 ванильных биома 26.4.1) и `TheEndBiomeSource`, подтверждённые тестом `VanillaBiomeParityTest` 1-в-1 против ванильного Minecraft 26.4.1.
+  - Гармонизированная палитра в стиле Chunkbase с рельефной светотенью и подчёркиванием границ биомов.
+- **Плавный асинхронный тайловый атлас (±30 000 000):**
+  - Выделенный фоновый воркер `rayon` с отменой устаревших запросов, quart-дедупликацией (ускорение в 16× на zoom 0 и в 4× на zoom 1), плавным fallback из родительских тайлов и ограниченным LRU-кэшем (`512` тайлов ≈ 32 МБ RAM).
+  - Умный dirty-check пропускает лишние перезаливки текстуры, когда карта неподвижна.
 - **Наложение исследованных чанков и биом под курсором:**
-  - Исследованные реальные чанки (с фильтрацией декоративных неполных блоков: травы, цветов и т.п.) накладываются поверх биомной карты по сиду; слой переключается кнопкой **Чанки: ВКЛ/ВЫКЛ** или клавишей `C`.
-  - В HUD в реальном времени отображаются мировые координаты `(X, Z)` и точное название биома под курсором мыши.
-  - Автоматическое чтение сида в одиночной игре (`IntegratedServer`) + поле ручного ввода сида на серверах.
+  - Исследованные реальные чанки (с фильтрацией декоративных неполных блоков) накладываются поверх карты биомов; слой переключается кнопкой **Чанки: ВКЛ/ВЫКЛ** или клавишей `C`.
+  - В HUD в реальном времени отображаются координаты `(X, Z)` и точное название биома под курсором мыши.
+  - Автоматическое чтение сида в одиночной игре (`IntegratedServer`) + поле ручного ввода на серверах.
 - **Векторная стрелка игрока:**
-  - Сглаженная векторная стрелка-шеврон с чёткой тёмной обводкой, точно поворачивается на любой угол `yaw` (`0–360°`) и сохраняет постоянный размер при любом зуме.
+  - Сглаженная векторная стрелка-шеврон с чёткой тёмной обводкой, поворачивается на любой угол `yaw` (`0–360°`) и не растягивается при зуме.
 - **Нативный рендер Minecraft 26.4.1 (Vulkan и OpenGL):**
-  - Стандартный пайплайн `NativeImage` + `ExternalTextureProvider` + `GuiGraphicsExtractor.blit` (`GuiPipeline.TEXTURED`), без единого сырого вызова OpenGL.
-  - Компиляция под `--release 25` (совместимость с Java 25–27), работает из коробки без `--enable-native-access=ALL-UNNAMED`.
+  - Стандартный пайплайн `NativeImage` + `ExternalTextureProvider` + `GuiGraphicsExtractor.blit` (`GuiPipeline.TEXTURED`), 0 сырых вызовов OpenGL.
+  - Компиляция под `--release 25` (Java 25–27), работает из коробки без `--enable-native-access=ALL-UNNAMED`.
 
 ---
 
@@ -47,14 +46,14 @@
 ## Структура монорепозитория
 
 ```text
-rustmap3d/
+rustmap/
 ├── rust-core/             # Нативное ядро на Rust (без unsafe вне map-ffi)
 │   ├── map-core/          # Координаты, измерения, бинарный кодек RM3B, извлечение поверхности, LRU-кэш
-│   ├── map-gen/           # Точные PRNG и шумы MC 26.4.1, 6D R-tree, палитра Chunkbase, тайловый LRU-кэш
-│   └── map-ffi/           # C-ABI v5 cdylib (биомы по сиду, тайловый 2D-рендер на rayon, оверлей реальных чанков)
+│   ├── map-gen/           # Точные PRNG и шумы MC 26.4.1, 6D R-tree, асинхронный тайловый кэш, палитра
+│   └── map-ffi/           # C-ABI v6 cdylib (`rustmap_native`)
 ├── minecraft-mod/         # Клиентский мод Fabric 26.4.1 (--release 25, Java 25–27)
-│   ├── src/main/          # WorldMap3dScreen, Map2dRenderer (векторная стрелка), Map2dCamera, FFM-мост
-│   └── src/test/          # Тесты JUnit 5: FFM ABI v5 и VanillaBiomeParityTest против MC 26.4.1
+│   ├── src/main/          # WorldMapScreen, Map2dRenderer (векторная стрелка), Map2dCamera, FFM-мост
+│   └── src/test/          # Тесты JUnit 5: FFM ABI v6 и VanillaBiomeParityTest против MC 26.4.1
 └── docs/
     ├── en/                # Документация (English)
     └── ru/                # Документация (Русский)
@@ -65,16 +64,19 @@ rustmap3d/
 ## Сборка и проверки
 
 ```bash
-# 1. Нативное ядро Rust
 cd rust-core
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 2. Мод Fabric (сборка release cdylib + Java 25 + тесты FFM и VanillaBiomeParityTest)
 cd ../minecraft-mod
 ./gradlew clean build --no-daemon
 ```
+
+## Документация
+
+- [Обзор архитектуры](docs/ru/architecture.md)
+- [Контракт C-ABI v6 и Java FFM](docs/ru/ffi-abi.md)
 
 ## Лицензия
 

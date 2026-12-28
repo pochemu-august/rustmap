@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.bridge;
+package io.github.pochemuaugust.rustmap.bridge;
 
 /**
  * Visual and lighting attributes of a palette entry in the {@code RM3B} binary chunk wire format.

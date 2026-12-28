@@ -1,22 +1,22 @@
 {
 	"schemaVersion": 1,
-	"id": "rustmap3d",
+	"id": "rustmap",
 	"version": "${version}",
-	"name": "RustMap3D",
+	"name": "rustmap",
 	"description": "Interactive in-game 2D/3D world map powered by a native Rust engine via the Java FFM API.",
 	"authors": [
 		"pochemu-august"
 	],
 	"contact": {
-		"homepage": "https://github.com/pochemu-august/rustmap3d",
-		"sources": "https://github.com/pochemu-august/rustmap3d",
-		"issues": "https://github.com/pochemu-august/rustmap3d/issues"
+		"homepage": "https://github.com/pochemu-august/rustmap",
+		"sources": "https://github.com/pochemu-august/rustmap",
+		"issues": "https://github.com/pochemu-august/rustmap/issues"
 	},
 	"license": "MIT",
 	"environment": "client",
 	"entrypoints": {
 		"client": [
-			"io.github.pochemuaugust.rustmap3d.client.RustMap3dClient"
+			"io.github.pochemuaugust.rustmap.client.RustMapClient"
 		]
 	},
 	"depends": {

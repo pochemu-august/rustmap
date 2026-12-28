@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.bridge;
+package io.github.pochemuaugust.rustmap.bridge;
 
 /**
  * Thrown when loading or calling the native Rust core fails.

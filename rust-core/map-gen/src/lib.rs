@@ -15,5 +15,5 @@ pub use climate::{BiomeSample, WorldBiomeGenerator};
 pub use seed::{WorldSeed, splitmix64};
 pub use tiles::{
     DEFAULT_MAX_CACHED_TILES, MAX_ZOOM_LEVEL, MapTile, TILE_SIZE, TileCache, TileKey,
-    generate_tile, select_zoom_level,
+    generate_tile, sample_tiles_with_fallback, select_zoom_level,
 };

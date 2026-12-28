@@ -1,9 +1,9 @@
-package io.github.pochemuaugust.rustmap3d.client;
+package io.github.pochemuaugust.rustmap.client;
 
-import io.github.pochemuaugust.rustmap3d.bridge.ChunkBatchWriter;
-import io.github.pochemuaugust.rustmap3d.bridge.ChunkBatchWriter.SectionPayload;
-import io.github.pochemuaugust.rustmap3d.bridge.NativeBridge;
-import io.github.pochemuaugust.rustmap3d.bridge.VoxelMaterial;
+import io.github.pochemuaugust.rustmap.bridge.ChunkBatchWriter;
+import io.github.pochemuaugust.rustmap.bridge.ChunkBatchWriter.SectionPayload;
+import io.github.pochemuaugust.rustmap.bridge.NativeBridge;
+import io.github.pochemuaugust.rustmap.bridge.VoxelMaterial;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;

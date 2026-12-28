@@ -1,6 +1,6 @@
-package io.github.pochemuaugust.rustmap3d.bridge;
+package io.github.pochemuaugust.rustmap.bridge;
 
-import io.github.pochemuaugust.rustmap3d.ffm.FfmNativeBridge;
+import io.github.pochemuaugust.rustmap.ffm.FfmNativeBridge;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -10,18 +10,18 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * Locates or extracts the bundled {@code rustmap3d_native} shared library and constructs
+ * Locates or extracts the bundled {@code rustmap_native} shared library and constructs
  * {@link FfmNativeBridge} directly using the finalized Java 25+ Foreign Function &amp; Memory API.
  */
 public final class NativeLibraryLoader {
     /** Optional JVM property overriding the path to the native shared library. */
-    public static final String OVERRIDE_PATH_PROPERTY = "rustmap3d.native.path";
+    public static final String OVERRIDE_PATH_PROPERTY = "rustmap.native.path";
 
     private NativeLibraryLoader() {
     }
 
     /**
-     * Loads the native library from {@code -Drustmap3d.native.path} if set, otherwise extracts
+     * Loads the native library from {@code -Drustmap.native.path} if set, otherwise extracts
      * the platform binary bundled under {@code /natives/<os>-<arch>/} inside the mod JAR.
      */
     public static NativeBridge loadBundled() {
@@ -35,7 +35,7 @@ public final class NativeLibraryLoader {
                 throw new NativeBridgeException(
                         "Bundled native library not found on classpath: " + resourcePath);
             }
-            Path tempDir = Files.createTempDirectory("rustmap3d-native-");
+            Path tempDir = Files.createTempDirectory("rustmap-native-");
             tempDir.toFile().deleteOnExit();
             Path extracted = tempDir.resolve(libraryFileName());
             Files.copy(in, extracted, StandardCopyOption.REPLACE_EXISTING);
@@ -83,11 +83,11 @@ public final class NativeLibraryLoader {
     static String libraryFileName() {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (os.contains("win")) {
-            return "rustmap3d_native.dll";
+            return "rustmap_native.dll";
         }
         if (os.contains("mac") || os.contains("darwin")) {
-            return "librustmap3d_native.dylib";
+            return "librustmap_native.dylib";
         }
-        return "librustmap3d_native.so";
+        return "librustmap_native.so";
     }
 }

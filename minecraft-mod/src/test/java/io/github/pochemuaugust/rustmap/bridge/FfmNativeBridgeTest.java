@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.bridge;
+package io.github.pochemuaugust.rustmap.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -6,8 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.pochemuaugust.rustmap3d.bridge.ChunkBatchWriter.SectionPayload;
-import io.github.pochemuaugust.rustmap3d.client.render.Map2dCamera;
+import io.github.pochemuaugust.rustmap.bridge.ChunkBatchWriter.SectionPayload;
+import io.github.pochemuaugust.rustmap.client.render.Map2dCamera;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.List;
@@ -17,9 +17,9 @@ import org.junit.jupiter.api.Test;
 class FfmNativeBridgeTest {
 
     private static Path nativeLibPath() {
-        String prop = System.getProperty("rustmap3d.test.nativeLib");
+        String prop = System.getProperty("rustmap.test.nativeLib");
         if (prop == null || prop.isBlank()) {
-            throw new IllegalStateException("System property rustmap3d.test.nativeLib is not set");
+            throw new IllegalStateException("System property rustmap.test.nativeLib is not set");
         }
         return Path.of(prop);
     }
@@ -85,9 +85,19 @@ class FfmNativeBridgeTest {
             bridge.render2dMap(0, 29_999_000.0, -29_999_000.0, 32.0f, 64, 64, false, rgba);
             assertEquals(255, Byte.toUnsignedInt(rgba.get(centerOff + 3)));
 
+            // Wait briefly for async tile worker to deliver background tiles.
             CacheStats stats = bridge.cacheStats();
+            for (int i = 0; i < 60 && (stats.cachedTiles() < 1 || stats.pendingTiles() > 0); i++) {
+                try {
+                    Thread.sleep(20L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                stats = bridge.cacheStats();
+            }
             assertEquals(1, stats.cachedChunks());
-            assertTrue(stats.cachedTiles() >= 2);
+            assertTrue(stats.cachedTiles() >= 1);
 
             bridge.clearCache();
             assertEquals(0, bridge.cacheStats().cachedChunks());

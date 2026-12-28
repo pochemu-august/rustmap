@@ -11,7 +11,7 @@ base {
 
 loom {
 	mods {
-		"rustmap3d" {
+		"rustmap" {
 			sourceSet sourceSets.main
 		}
 	}
@@ -35,8 +35,8 @@ def osArch = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
 def nativeOs = osName.contains('win') ? 'windows' : (osName.contains('mac') ? 'macos' : 'linux')
 def nativeArch = (osArch in ['amd64', 'x86_64']) ? 'x86_64' : ((osArch in ['aarch64', 'arm64']) ? 'aarch64' : osArch)
 def nativePlatform = "${nativeOs}-${nativeArch}"
-def nativeFileName = nativeOs == 'windows' ? 'rustmap3d_native.dll'
-		: (nativeOs == 'macos' ? 'librustmap3d_native.dylib' : 'librustmap3d_native.so')
+def nativeFileName = nativeOs == 'windows' ? 'rustmap_native.dll'
+		: (nativeOs == 'macos' ? 'librustmap_native.dylib' : 'librustmap_native.so')
 def rustDir = layout.projectDirectory.dir('../rust-core')
 def nativeLibFile = rustDir.file("target/release/${nativeFileName}")
 def licenseFile = layout.projectDirectory.file('../LICENSE')
@@ -93,7 +93,7 @@ jar {
 test {
 	useJUnitPlatform()
 	dependsOn cargoBuild
-	systemProperty 'rustmap3d.test.nativeLib', nativeLibFile.asFile.absolutePath
+	systemProperty 'rustmap.test.nativeLib', nativeLibFile.asFile.absolutePath
 	systemProperty 'joml.nounsafe', 'true'
 	testLogging {
 		events 'passed', 'skipped', 'failed'

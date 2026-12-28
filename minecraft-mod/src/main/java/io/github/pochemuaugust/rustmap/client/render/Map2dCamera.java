@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.client.render;
+package io.github.pochemuaugust.rustmap.client.render;
 
 /**
  * Pure 2D top-down camera for the infinite seed-map atlas across {@code ±30,000,000} blocks.

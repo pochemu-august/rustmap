@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.bridge;
+package io.github.pochemuaugust.rustmap.bridge;
 
 import java.nio.ByteBuffer;
 import java.util.Optional;
@@ -7,8 +7,8 @@ import java.util.Optional;
  * Java 25+ interface over the Rust 2D seed-map C-ABI v5 core ({@code map-ffi}).
  */
 public interface NativeBridge extends AutoCloseable {
-    /** Expected C-ABI version exported by {@code rm3d_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 5;
+    /** Expected C-ABI version exported by {@code rm_abi_version()}. */
+    int EXPECTED_ABI_VERSION = 6;
 
     /** Returned by {@link #dimensionFromKey(String)} for an unrecognised registry key. */
     int DIMENSION_UNKNOWN = -1;

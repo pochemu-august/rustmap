@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.bridge;
+package io.github.pochemuaugust.rustmap.bridge;
 
 /**
  * Validated player spatial state returned by the native Rust core ({@code Rm3dPlayerInfo}).

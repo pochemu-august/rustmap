@@ -1,0 +1,11 @@
+{
+  "key.category.rustmap.main": "RustMap Atlas",
+  "key.rustmap.open_map": "Open 2D World Atlas",
+  "screen.rustmap.title": "RustMap — 2D Seed Atlas",
+  "screen.rustmap.real_on": "Explored: ON",
+  "screen.rustmap.real_off": "Explored: OFF",
+  "screen.rustmap.seed_hint": "World Seed...",
+  "screen.rustmap.apply_seed": "Apply",
+  "screen.rustmap.controls": "Drag / WASD: Pan (±30M) | Scroll / Q / E: Zoom | C: Toggle Explored Chunks | R: Reset | M / Esc: Close",
+  "message.rustmap.native_unavailable": "[RustMap] Native core is unavailable: %s"
+}

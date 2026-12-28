@@ -1,11 +1,11 @@
-package io.github.pochemuaugust.rustmap3d.client;
+package io.github.pochemuaugust.rustmap.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import io.github.pochemuaugust.rustmap3d.bridge.CacheStats;
-import io.github.pochemuaugust.rustmap3d.bridge.NativeBridge;
-import io.github.pochemuaugust.rustmap3d.bridge.PlayerInfo;
-import io.github.pochemuaugust.rustmap3d.client.render.Map2dCamera;
-import io.github.pochemuaugust.rustmap3d.client.render.Map2dRenderer;
+import io.github.pochemuaugust.rustmap.bridge.CacheStats;
+import io.github.pochemuaugust.rustmap.bridge.NativeBridge;
+import io.github.pochemuaugust.rustmap.bridge.PlayerInfo;
+import io.github.pochemuaugust.rustmap.client.render.Map2dCamera;
+import io.github.pochemuaugust.rustmap.client.render.Map2dRenderer;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -38,8 +38,8 @@ import org.slf4j.LoggerFactory;
  * </ul>
  */
 @Environment(EnvType.CLIENT)
-public final class WorldMap3dScreen extends Screen {
-    private static final Logger LOGGER = LoggerFactory.getLogger(RustMap3dClient.MOD_ID);
+public final class WorldMapScreen extends Screen {
+    private static final Logger LOGGER = LoggerFactory.getLogger(RustMapClient.MOD_ID);
     private static final double KEY_PAN_PIXELS_PER_SEC = 420.0;
     private static final double KEY_ZOOM_PER_SEC = 2.6;
 
@@ -59,7 +59,7 @@ public final class WorldMap3dScreen extends Screen {
     private Button realChunksButton;
     private EditBox seedBox;
 
-    public WorldMap3dScreen(
+    public WorldMapScreen(
             NativeBridge bridge,
             Map2dRenderer map2dRenderer,
             Map2dCamera camera,
@@ -70,7 +70,7 @@ public final class WorldMap3dScreen extends Screen {
             Consumer<Boolean> onShowRealChanged,
             Consumer<OptionalLong> onSeedChanged
     ) {
-        super(Component.translatable("screen.rustmap3d.title"));
+        super(Component.translatable("screen.rustmap.title"));
         this.bridge = bridge;
         this.map2dRenderer = map2dRenderer;
         this.camera = camera;
@@ -103,10 +103,10 @@ public final class WorldMap3dScreen extends Screen {
                 y + 1,
                 156,
                 18,
-                Component.translatable("screen.rustmap3d.seed_hint")
+                Component.translatable("screen.rustmap.seed_hint")
         );
         this.seedBox.setMaxLength(32);
-        this.seedBox.setHint(Component.translatable("screen.rustmap3d.seed_hint"));
+        this.seedBox.setHint(Component.translatable("screen.rustmap.seed_hint"));
         if (this.activeSeed.isPresent()) {
             this.seedBox.setValue(Long.toString(this.activeSeed.getAsLong()));
         }
@@ -114,7 +114,7 @@ public final class WorldMap3dScreen extends Screen {
         x += 160;
 
         addRenderableWidget(
-                Button.builder(Component.translatable("screen.rustmap3d.apply_seed"), btn -> applySeedFromBox())
+                Button.builder(Component.translatable("screen.rustmap.apply_seed"), btn -> applySeedFromBox())
                         .bounds(x, y, 54, 20)
                         .build()
         );
@@ -228,7 +228,7 @@ public final class WorldMap3dScreen extends Screen {
         }
 
         // Cursor coordinates + biome pill at bottom-left above controls bar
-        String biomeDisplay = cursorBiome.map(WorldMap3dScreen::formatBiomeName).orElse("No seed");
+        String biomeDisplay = cursorBiome.map(WorldMapScreen::formatBiomeName).orElse("No seed");
         String cursorText = String.format(
                 Locale.ROOT,
                 "Cursor: X %d, Z %d  |  Biome: %s",
@@ -242,7 +242,7 @@ public final class WorldMap3dScreen extends Screen {
 
         // Bottom controls hint bar
         guiGraphics.fill(0, this.height - 22, this.width, this.height, 0xCC080C14);
-        Component controls = Component.translatable("screen.rustmap3d.controls");
+        Component controls = Component.translatable("screen.rustmap.controls");
         int controlsX = Math.max(10, (this.width - this.font.width(controls)) / 2);
         guiGraphics.text(this.font, controls, controlsX, this.height - 15, 0xFFC8D6E8, true);
     }
@@ -304,7 +304,7 @@ public final class WorldMap3dScreen extends Screen {
 
     private Component realChunksButtonLabel() {
         return Component.translatable(
-                this.showRealChunks ? "screen.rustmap3d.real_on" : "screen.rustmap3d.real_off");
+                this.showRealChunks ? "screen.rustmap.real_on" : "screen.rustmap.real_off");
     }
 
     private void pollContinuousKeyboardNavigation(double dt) {

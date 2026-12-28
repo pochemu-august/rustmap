@@ -1,4 +1,4 @@
-package io.github.pochemuaugust.rustmap3d.bridge;
+package io.github.pochemuaugust.rustmap.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -39,9 +39,9 @@ class VanillaBiomeParityTest {
     }
 
     private static Path nativeLibPath() {
-        String prop = System.getProperty("rustmap3d.test.nativeLib");
+        String prop = System.getProperty("rustmap.test.nativeLib");
         if (prop == null || prop.isBlank()) {
-            throw new IllegalStateException("System property rustmap3d.test.nativeLib is not set");
+            throw new IllegalStateException("System property rustmap.test.nativeLib is not set");
         }
         return Path.of(prop);
     }

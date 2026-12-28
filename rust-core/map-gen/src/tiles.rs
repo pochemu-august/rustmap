@@ -1,22 +1,24 @@
-//! On-demand tiled 2D biome atlas with bounded LRU caching and `rayon` parallel generation.
-//!
-//! Covers the entire `[-30_000_000, +30_000_000]` Minecraft world without a fixed radius limit:
-//! only tiles visible in the viewport are generated and cached.
+//! Non-blocking asynchronous tiled 2D biome atlas with quart deduplication, parent-tile
+//! fallback, and bounded LRU caching across `[-30_000_000, +30_000_000]`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 use map_core::Dimension;
 use rayon::prelude::*;
 
 use crate::biome_colors::{biome_rgb, is_water_biome};
-use crate::climate::WorldBiomeGenerator;
+use crate::climate::{BiomeSample, WorldBiomeGenerator};
 
 /// Side length of each cached RGBA8 map tile in pixels (`128 x 128 x 4 = 64 KiB`).
 pub const TILE_SIZE: usize = 128;
 /// Maximum supported zoom level (`step = 1 << zoom_level` blocks/pixel, up to 64 b/px = 8192 bl/tile).
 pub const MAX_ZOOM_LEVEL: u8 = 6;
-/// Default maximum cached tiles in RAM (`384 * 64 KiB = 24 MiB`).
-pub const DEFAULT_MAX_CACHED_TILES: usize = 384;
+/// Default maximum cached tiles in RAM (`512 * 64 KiB = 32 MiB`).
+pub const DEFAULT_MAX_CACHED_TILES: usize = 512;
 
 /// Unique key for a tile in the infinite 2D biome atlas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,15 +40,16 @@ pub struct MapTile {
     pub rgba: Vec<u8>,
 }
 
-/// Generates a single `TILE_SIZE x TILE_SIZE` RGBA8 tile with Chunkbase-style biome colors and
-/// subtle relief hillshading.
+/// Generates a single `TILE_SIZE x TILE_SIZE` RGBA8 tile with quart deduplication (up to 16x
+/// faster on zoom 0 and 4x faster on zoom 1) and topographic relief shading.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap
 )]
 pub fn generate_tile(biome_gen: &WorldBiomeGenerator, key: TileKey) -> MapTile {
-    let step = 1i64 << key.zoom_level.min(MAX_ZOOM_LEVEL);
+    let zoom = key.zoom_level.min(MAX_ZOOM_LEVEL);
+    let step = 1i64 << zoom;
     let tile_span = (TILE_SIZE as i64) * step;
     let base_x = i64::from(key.tile_x) * tile_span;
     let base_z = i64::from(key.tile_z) * tile_span;
@@ -54,41 +57,76 @@ pub fn generate_tile(biome_gen: &WorldBiomeGenerator, key: TileKey) -> MapTile {
     let mut biomes = vec![0u16; TILE_SIZE * TILE_SIZE];
     let mut reliefs = vec![0.0_f32; TILE_SIZE * TILE_SIZE];
 
-    for py in 0..TILE_SIZE {
-        let wz = (base_z + (py as i64) * step).clamp(-30_000_000, 30_000_000) as i32;
-        let row_off = py * TILE_SIZE;
-        for px in 0..TILE_SIZE {
-            let wx = (base_x + (px as i64) * step).clamp(-30_000_000, 30_000_000) as i32;
-            let sample = biome_gen.sample_block(key.dimension, wx, wz);
-            biomes[row_off + px] = sample.biome_id;
-            reliefs[row_off + px] = sample.relief;
+    // Minecraft biomes are quantized to 4x4 block quarts.
+    // On zoom 0 (step=1) each quart covers 4x4 pixels (16x speedup).
+    // On zoom 1 (step=2) each quart covers 2x2 pixels (4x speedup).
+    if zoom <= 1 {
+        let px_per_quart = if zoom == 0 { 4usize } else { 2usize };
+        let q_count = TILE_SIZE / px_per_quart;
+        for qy in 0..q_count {
+            let wz = (base_z + ((qy * px_per_quart) as i64) * step).clamp(-30_000_000, 30_000_000)
+                as i32;
+            for qx in 0..q_count {
+                let wx = (base_x + ((qx * px_per_quart) as i64) * step)
+                    .clamp(-30_000_000, 30_000_000) as i32;
+                let sample = biome_gen.sample_block(key.dimension, wx, wz);
+                fill_quart_block(
+                    &mut biomes,
+                    &mut reliefs,
+                    qx * px_per_quart,
+                    qy * px_per_quart,
+                    px_per_quart,
+                    sample,
+                );
+            }
+        }
+    } else {
+        for py in 0..TILE_SIZE {
+            let wz = (base_z + (py as i64) * step).clamp(-30_000_000, 30_000_000) as i32;
+            let row_off = py * TILE_SIZE;
+            for px in 0..TILE_SIZE {
+                let wx = (base_x + (px as i64) * step).clamp(-30_000_000, 30_000_000) as i32;
+                let sample = biome_gen.sample_block(key.dimension, wx, wz);
+                biomes[row_off + px] = sample.biome_id;
+                reliefs[row_off + px] = sample.relief;
+            }
         }
     }
 
     let mut rgba = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+    let grad_step = if zoom == 0 {
+        4usize
+    } else if zoom == 1 {
+        2usize
+    } else {
+        1usize
+    };
+
     for py in 0..TILE_SIZE {
         let row_off = py * TILE_SIZE;
-        let nw_row = py.saturating_sub(1) * TILE_SIZE;
+        let nw_row = py.saturating_sub(grad_step) * TILE_SIZE;
         for px in 0..TILE_SIZE {
             let idx = row_off + px;
             let biome_id = biomes[idx];
             let [r, g, b] = biome_rgb(biome_id);
 
-            let nw_idx = nw_row + px.saturating_sub(1);
-            let slope = (reliefs[idx] - reliefs[nw_idx]).clamp(-0.35, 0.35);
+            let nw_idx = nw_row + px.saturating_sub(grad_step);
+            let slope = (reliefs[idx] - reliefs[nw_idx]).clamp(-0.4, 0.4);
+            // Combine NW directional hillshade with gentle altitude brightness.
+            let alt_tint = (reliefs[idx] * 0.08).clamp(-0.10, 0.12);
             let shade = if is_water_biome(biome_id) {
-                (1.0 + slope * 0.25).clamp(0.88, 1.12)
+                (1.0 + slope * 0.25 + alt_tint * 0.5).clamp(0.84, 1.14)
             } else {
-                (1.0 + slope * 0.95).clamp(0.76, 1.24)
+                (1.0 + slope * 1.05 + alt_tint).clamp(0.74, 1.26)
             };
 
-            // Subtle biome-border contrast (darkens 1px border between distinct biomes slightly).
+            // Crisp 1px biome-border darkening for readability.
             let mut border = 1.0_f32;
             if px > 0 && biomes[idx - 1] != biome_id {
-                border *= 0.92;
+                border *= 0.91;
             }
             if py > 0 && biomes[idx - TILE_SIZE] != biome_id {
-                border *= 0.92;
+                border *= 0.91;
             }
 
             let mult = shade * border;
@@ -103,71 +141,193 @@ pub fn generate_tile(biome_gen: &WorldBiomeGenerator, key: TileKey) -> MapTile {
     MapTile { rgba }
 }
 
-/// Bounded LRU cache of pre-rendered 2D biome tiles.
-#[derive(Debug)]
+#[inline]
+fn fill_quart_block(
+    biomes: &mut [u16],
+    reliefs: &mut [f32],
+    x0: usize,
+    y0: usize,
+    size: usize,
+    sample: BiomeSample,
+) {
+    for dy in 0..size {
+        let row = (y0 + dy) * TILE_SIZE + x0;
+        for dx in 0..size {
+            biomes[row + dx] = sample.biome_id;
+            reliefs[row + dx] = sample.relief;
+        }
+    }
+}
+
+struct WorkerJob {
+    generation: u64,
+    biome_gen: Arc<WorldBiomeGenerator>,
+    keys: Vec<TileKey>,
+}
+
+struct CompletedBatch {
+    generation: u64,
+    tiles: Vec<(TileKey, MapTile)>,
+}
+
+struct SharedQueue {
+    pending: Option<WorkerJob>,
+    shutdown: bool,
+}
+
+/// Non-blocking LRU cache of 2D biome tiles backed by a dedicated background `rayon` worker.
+///
+/// The render thread never blocks on tile generation: missing tiles are queued asynchronously and
+/// superseded automatically when the user pans or zooms quickly, while [`TileCache::sample_pixel`]
+/// seamlessly falls back to any cached coarser parent tile so the screen never flashes blank.
 pub struct TileCache {
     max_tiles: usize,
     tiles: HashMap<TileKey, MapTile>,
     lru: VecDeque<TileKey>,
+    in_flight: HashSet<TileKey>,
+    generation: Arc<AtomicU64>,
+    queue: Arc<(Mutex<SharedQueue>, Condvar)>,
+    completed_rx: Receiver<CompletedBatch>,
+    worker: Option<JoinHandle<()>>,
     hits: u64,
     misses: u64,
     evictions: u64,
 }
 
+impl std::fmt::Debug for TileCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TileCache")
+            .field("max_tiles", &self.max_tiles)
+            .field("cached_tiles", &self.tiles.len())
+            .field("in_flight", &self.in_flight.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TileCache {
-    /// Creates an empty tile cache holding at most `max_tiles` tiles.
+    /// Creates a new asynchronous tile cache holding at most `max_tiles` tiles in RAM.
     pub fn new(max_tiles: usize) -> Self {
-        let cap = max_tiles.max(16);
+        let cap = max_tiles.max(32);
+        let generation = Arc::new(AtomicU64::new(1));
+        let queue = Arc::new((
+            Mutex::new(SharedQueue {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let (tx, rx) = mpsc::channel();
+
+        let worker = spawn_worker(Arc::clone(&generation), Arc::clone(&queue), tx);
+
         Self {
             max_tiles: cap,
             tiles: HashMap::with_capacity(cap),
             lru: VecDeque::with_capacity(cap),
+            in_flight: HashSet::new(),
+            generation,
+            queue,
+            completed_rx: rx,
+            worker: Some(worker),
             hits: 0,
             misses: 0,
             evictions: 0,
         }
     }
 
-    /// Clears all cached tiles (called when the world seed changes).
+    /// Clears all cached tiles and cancels any obsolete background work (e.g. seed change).
     pub fn clear(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.tiles.clear();
         self.lru.clear();
+        self.in_flight.clear();
+        while self.completed_rx.try_recv().is_ok() {}
+        if let Ok(mut guard) = self.queue.0.lock() {
+            guard.pending = None;
+        }
     }
 
-    /// Number of tiles currently resident in RAM.
-    pub fn len(&self) -> usize {
-        self.tiles.len()
+    /// Drains any completed tiles from the background worker without blocking.
+    /// Returns the number of newly integrated tiles.
+    pub fn poll_completed(&mut self) -> usize {
+        let current_gen = self.generation.load(Ordering::SeqCst);
+        let mut added = 0usize;
+        while let Ok(batch) = self.completed_rx.try_recv() {
+            if batch.generation != current_gen {
+                continue;
+            }
+            for (key, tile) in batch.tiles {
+                self.in_flight.remove(&key);
+                if self.tiles.insert(key, tile).is_none() {
+                    self.lru.push_back(key);
+                }
+                added += 1;
+                while self.tiles.len() > self.max_tiles {
+                    if let Some(oldest) = self.lru.pop_front() {
+                        if self.tiles.remove(&oldest).is_some() {
+                            self.evictions += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        added
     }
 
-    /// Whether the tile cache is empty.
-    pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
+    /// Requests missing tiles asynchronously without blocking the caller.
+    /// Supersedes any older unstarted viewport request so rapid pan/zoom stays responsive.
+    pub fn request_visible_async(
+        &mut self,
+        biome_gen: &Arc<WorldBiomeGenerator>,
+        needed: &[TileKey],
+    ) -> usize {
+        let mut missing = Vec::new();
+        for &key in needed {
+            if self.tiles.contains_key(&key) {
+                self.hits += 1;
+            } else {
+                self.misses += 1;
+                if !self.in_flight.contains(&key) {
+                    missing.push(key);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return 0;
+        }
+
+        // Replace any stale queued job with the latest visible tiles (bounded batch).
+        let batch_len = missing.len().min(32);
+        missing.truncate(batch_len);
+        for &k in &missing {
+            self.in_flight.insert(k);
+        }
+
+        let current_gen = self.generation.load(Ordering::SeqCst);
+        if let Ok(mut guard) = self.queue.0.lock() {
+            // If an older unstarted job is replaced, clear its in-flight markers so those tiles
+            // can be requested again if the user pans back.
+            if let Some(old_job) = guard.pending.take() {
+                for old_k in old_job.keys {
+                    if !missing.contains(&old_k) {
+                        self.in_flight.remove(&old_k);
+                    }
+                }
+            }
+            guard.pending = Some(WorkerJob {
+                generation: current_gen,
+                biome_gen: Arc::clone(biome_gen),
+                keys: missing,
+            });
+            self.queue.1.notify_one();
+        }
+        batch_len
     }
 
-    /// Cumulative tile cache hits.
-    pub fn hits(&self) -> u64 {
-        self.hits
-    }
-
-    /// Cumulative tile cache misses.
-    pub fn misses(&self) -> u64 {
-        self.misses
-    }
-
-    /// Cumulative LRU tile evictions.
-    pub fn evictions(&self) -> u64 {
-        self.evictions
-    }
-
-    /// Looks up a cached tile without mutating LRU order (safe for `rayon` parallel read).
-    #[inline]
-    pub fn peek(&self, key: &TileKey) -> Option<&MapTile> {
-        self.tiles.get(key)
-    }
-
-    /// Ensures up to `max_new` missing tiles from `needed` are generated in parallel via `rayon`
-    /// and inserted into the bounded LRU cache.
-    pub fn ensure_visible_parallel(
+    /// Synchronous parallel helper used by tests or initial cold-start warmup.
+    pub fn ensure_visible_sync(
         &mut self,
         biome_gen: &WorldBiomeGenerator,
         needed: &[TileKey],
@@ -187,14 +347,13 @@ impl TileCache {
         if missing.is_empty() {
             return 0;
         }
-
         let generated: Vec<(TileKey, MapTile)> = missing
             .into_par_iter()
             .map(|k| (k, generate_tile(biome_gen, k)))
             .collect();
-
         let count = generated.len();
         for (key, tile) in generated {
+            self.in_flight.remove(&key);
             if self.tiles.insert(key, tile).is_none() {
                 self.lru.push_back(key);
             }
@@ -210,6 +369,166 @@ impl TileCache {
         }
         count
     }
+
+    /// Read-only view of resident tiles (`Sync`, safe to share across `rayon` compositor threads).
+    #[inline]
+    pub fn tiles_map(&self) -> &HashMap<TileKey, MapTile> {
+        &self.tiles
+    }
+
+    /// Samples an RGBA8 pixel at world block `(wx, wz)` for `zoom_level`, seamlessly falling back
+    /// to any cached coarser parent tile (`zoom_level + 1..=MAX_ZOOM_LEVEL`) if the exact tile is
+    /// still rendering in the background.
+    #[inline]
+    pub fn sample_pixel_with_fallback(
+        &self,
+        dimension: Dimension,
+        zoom_level: u8,
+        wx: i64,
+        wz: i64,
+    ) -> [u8; 4] {
+        sample_tiles_with_fallback(&self.tiles, dimension, zoom_level, wx, wz)
+    }
+
+    /// Number of tiles currently resident in RAM.
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Whether the tile cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    /// Number of tiles currently queued or rendering in the background worker.
+    pub fn pending_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Cumulative tile cache hits.
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Cumulative tile cache misses.
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// Cumulative LRU tile evictions.
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+}
+
+impl Drop for TileCache {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.queue.0.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            self.queue.1.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_worker(
+    generation: Arc<AtomicU64>,
+    queue: Arc<(Mutex<SharedQueue>, Condvar)>,
+    tx: Sender<CompletedBatch>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("rustmap-tile-worker".to_owned())
+        .spawn(move || {
+            loop {
+                let job = {
+                    let Ok(mut guard) = queue.0.lock() else {
+                        return;
+                    };
+                    while guard.pending.is_none() && !guard.shutdown {
+                        guard = match queue.1.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        return;
+                    }
+                    guard.pending.take()
+                };
+
+                let Some(job) = job else {
+                    continue;
+                };
+                if job.generation != generation.load(Ordering::SeqCst) {
+                    continue;
+                }
+
+                // Generate small chunks of 8 tiles at a time so results stream in smoothly.
+                for chunk in job.keys.chunks(8) {
+                    if job.generation != generation.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let tiles: Vec<(TileKey, MapTile)> = chunk
+                        .par_iter()
+                        .map(|&k| (k, generate_tile(&job.biome_gen, k)))
+                        .collect();
+                    if tx
+                        .send(CompletedBatch {
+                            generation: job.generation,
+                            tiles,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn rustmap tile worker thread")
+}
+
+/// Samples an RGBA8 pixel from a `Sync` tile map with automatic coarser parent-tile fallback.
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+pub fn sample_tiles_with_fallback<S: std::hash::BuildHasher>(
+    tiles: &HashMap<TileKey, MapTile, S>,
+    dimension: Dimension,
+    zoom_level: u8,
+    wx: i64,
+    wz: i64,
+) -> [u8; 4] {
+    for z in zoom_level..=MAX_ZOOM_LEVEL {
+        let step = 1i64 << z;
+        let span = (TILE_SIZE as i64) * step;
+        let tx = wx.div_euclid(span) as i32;
+        let tz = wz.div_euclid(span) as i32;
+        let key = TileKey {
+            dimension,
+            zoom_level: z,
+            tile_x: tx,
+            tile_z: tz,
+        };
+        if let Some(tile) = tiles.get(&key) {
+            let px = (wx.rem_euclid(span) / step) as usize;
+            let py = (wz.rem_euclid(span) / step) as usize;
+            let off = (py * TILE_SIZE + px) * 4;
+            return [
+                tile.rgba[off],
+                tile.rgba[off + 1],
+                tile.rgba[off + 2],
+                tile.rgba[off + 3],
+            ];
+        }
+    }
+    [14, 20, 34, 255]
 }
 
 /// Selects the optimal tile `zoom_level` (`0..=6`) for a given `blocks_per_pixel` scale.
