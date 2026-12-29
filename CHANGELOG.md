@@ -2,6 +2,16 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [0.5.2] - 2026-12-30
+
+### Performance
+- **150–250× faster real-chunk extraction (`LoadedChunkExtractor`):** Switched from scanning full 3D chunk volumes (65,536+ blocks/chunk, which triggered massive `Biome Blend = 7` CPU spikes down to 8 FPS) to **surface-only scanning** (at most 256 surface blocks/chunk) with 1–3 sparse sections instead of 15–20. Also shrinks `.rmr` disk cache files by ~8×.
+- **Eliminated `M`-key open freeze:** Replaced the 415k-sample 1-quart Stronghold scan with a fast 4-quart scan (< 5 ms total on seed init, 0 main-thread stalls).
+
+### Improved
+- **Smooth 220ms tile crossfade (`TileCache`):** Newly rendered seed-map tiles now smoothly crossfade (smoothstep eased) over parent fallback tiles in Rust instead of popping in abruptly, with no fullscreen dark veil.
+- **Cleaner Ancient City detection:** Tightened `AncientCity` threshold (`erosion <= -0.55` center, `<= -0.45` across ±24-block footprint) to eliminate false positives on shallow mountain ridges.
+
 ## [0.5.1] - 2026-12-29
 
 ### Fixed

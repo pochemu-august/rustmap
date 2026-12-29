@@ -62,7 +62,6 @@ public final class WorldMapScreen extends Screen {
                     | StructurePin.bit(StructurePin.NETHER_FORTRESS)
                     | StructurePin.bit(StructurePin.BASTION_REMNANT);
     private static final long STRUCTURE_QUERY_MIN_INTERVAL_NANOS = 120_000_000L;
-    private static final long OPEN_FADE_DURATION_NANOS = 180_000_000L;
 
     // Unified Obsidian Dark Design Tokens
     private static final int COL_PANEL_BG = 0xEE0B0D12;
@@ -157,7 +156,6 @@ public final class WorldMapScreen extends Screen {
     private boolean drawerOpen;
     private int activeTab = TAB_STRUCTURES;
     private int drawerScroll;
-    private long openTimeNanos;
     private long lastFrameNanos;
     private String lastRenderErrorKey = "";
     private String statusToast = "";
@@ -273,8 +271,7 @@ public final class WorldMapScreen extends Screen {
     @Override
     protected void init() {
         super.init();
-        this.openTimeNanos = System.nanoTime();
-        this.lastFrameNanos = this.openTimeNanos;
+        this.lastFrameNanos = System.nanoTime();
         this.mapDragging = false;
         this.rmbPressed = false;
         this.rmbDragged = false;
@@ -514,17 +511,6 @@ public final class WorldMapScreen extends Screen {
 
         // Render active EditBox (searchBox or wpNameBox) on top of its frame.
         super.extractRenderState(guiGraphics);
-
-        // Smooth 180ms fade-in veil on screen open to mask initial tile warmup seamlessly.
-        long openElapsed = now - this.openTimeNanos;
-        if (openElapsed >= 0L && openElapsed < OPEN_FADE_DURATION_NANOS) {
-            double progress = (double) openElapsed / OPEN_FADE_DURATION_NANOS;
-            double eased = 1.0 - progress * progress;
-            int alpha = (int) Math.round(eased * 210.0);
-            if (alpha > 2) {
-                guiGraphics.fill(0, 0, this.width, this.height, (alpha << 24) | 0x080A0F);
-            }
-        }
     }
 
     private HoveredMarker renderStructureIcons(
@@ -566,7 +552,7 @@ public final class WorldMapScreen extends Screen {
                     this.lastStructMinZ,
                     this.lastStructMaxZ,
                     effectiveMask,
-                    640
+                    320
             );
         }
 

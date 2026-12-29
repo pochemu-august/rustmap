@@ -197,10 +197,10 @@ impl WorldBiomeGenerator {
         self.sample_quart(dimension, block_x >> 2, block_z >> 2)
     }
 
-    /// Exact vanilla `OverworldBiomeBuilder.addUndergroundBiomes` predicate for `deep_dark`
-    /// (`y = -51`, `depth = 1.1`, `erosion <= -0.375` under continental land).
+    /// Returns Overworld `(erosion, continentalness)` at `(block_x, block_z)` for underground
+    /// `deep_dark` & Ancient City filtering.
     #[inline]
-    pub fn is_deep_dark_at(&self, block_x: i32, block_z: i32) -> bool {
+    pub fn overworld_erosion_continentalness(&self, block_x: i32, block_z: i32) -> (f32, f32) {
         let qx = block_x >> 2;
         let qz = block_z >> 2;
         let bx = f64::from(qx << 2);
@@ -209,8 +209,14 @@ impl WorldBiomeGenerator {
         let sz = f64::from(self.ow_offset.get(bz * 0.25, bx * 0.25, 0.0) * 4.0);
         let nx = bx * 0.25 + sx;
         let nz = bz * 0.25 + sz;
-        let eros = self.ow_eros.get(nx, 0.0, nz);
-        let cont = self.ow_cont.get(nx, 0.0, nz);
+        (self.ow_eros.get(nx, 0.0, nz), self.ow_cont.get(nx, 0.0, nz))
+    }
+
+    /// Exact vanilla `OverworldBiomeBuilder.addUndergroundBiomes` predicate for `deep_dark`
+    /// (`y = -51`, `depth = 1.1`, `erosion <= -0.375` under continental land).
+    #[inline]
+    pub fn is_deep_dark_at(&self, block_x: i32, block_z: i32) -> bool {
+        let (eros, cont) = self.overworld_erosion_continentalness(block_x, block_z);
         eros <= -0.375 && cont > -0.19
     }
 

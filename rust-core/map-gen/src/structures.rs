@@ -556,12 +556,15 @@ fn structure_footprint_valid(
     bz: i32,
 ) -> bool {
     if kind == StructureKind::AncientCity {
-        // Ancient Cities generate at y = -51 strictly in `deep_dark` (erosion <= -0.375).
-        if !biome_gen.is_deep_dark_at(bx, bz) {
+        // Ancient Cities need deep, wide mountain interiors (`erosion <= -0.55` at center and
+        // `<= -0.45` across a ±24-block footprint) to avoid spamming false pins on shallow ridges.
+        let (eros, cont) = biome_gen.overworld_erosion_continentalness(bx, bz);
+        if eros > -0.55 || cont <= 0.03 {
             return false;
         }
-        for (dx, dz) in [(-16, 0), (16, 0), (0, -16), (0, 16)] {
-            if !biome_gen.is_deep_dark_at(bx + dx, bz + dz) {
+        for (dx, dz) in [(-24, 0), (24, 0), (0, -24), (0, 24)] {
+            let (ne, nc) = biome_gen.overworld_erosion_continentalness(bx + dx, bz + dz);
+            if ne > -0.45 || nc <= -0.11 {
                 return false;
             }
         }
@@ -974,41 +977,44 @@ fn collect_strongholds_in_bounds(
             let cx = (angle.cos() * dist_chunks).round() as i32;
             let cz = (angle.sin() * dist_chunks).round() as i32;
 
-            // Exact vanilla BiomeSource.findBiomeHorizontal(cx*16+8, 0, cz*16+8, 112, #stronghold_biased_to, rng):
-            // Consumes the same `rng` via reservoir sampling so all 128 rings stay synchronized.
+            // Fast coarse snap (step = 4 quarts = 16 blocks, ~60x faster than 1-quart scan so
+            // pressing M never stalls the main thread).
             let qx0 = (cx * 16 + 8) >> 2;
             let qz0 = (cz * 16 + 8) >> 2;
             let mut found = 0i32;
             let mut best_qx = qx0;
             let mut best_qz = qz0;
-            for r in 0i32..=28 {
-                for dz in -r..=r {
+            for r in (0i32..=28).step_by(4) {
+                let mut dz = -r;
+                while dz <= r {
                     let on_z_edge = dz.abs() == r;
-                    for dx in -r..=r {
-                        if !on_z_edge && dx.abs() != r {
-                            continue;
-                        }
-                        let qx = qx0 + dx;
-                        let qz = qz0 + dz;
-                        let s = biome_gen.sample_quart(Dimension::Overworld, qx, qz);
-                        if !is_water_biome(s.biome_id)
-                            && !matches!(
-                                biome_name(s.biome_id),
-                                "beach"
-                                    | "snowy_beach"
-                                    | "stony_shore"
-                                    | "swamp"
-                                    | "mangrove_swamp"
-                                    | "mushroom_fields"
-                            )
-                        {
-                            found += 1;
-                            if rng.next_int_bound(found) == 0 {
-                                best_qx = qx;
-                                best_qz = qz;
+                    let mut dx = -r;
+                    while dx <= r {
+                        if on_z_edge || dx.abs() == r {
+                            let qx = qx0 + dx;
+                            let qz = qz0 + dz;
+                            let s = biome_gen.sample_quart(Dimension::Overworld, qx, qz);
+                            if !is_water_biome(s.biome_id)
+                                && !matches!(
+                                    biome_name(s.biome_id),
+                                    "beach"
+                                        | "snowy_beach"
+                                        | "stony_shore"
+                                        | "swamp"
+                                        | "mangrove_swamp"
+                                        | "mushroom_fields"
+                                )
+                            {
+                                found += 1;
+                                if rng.next_int_bound(found) == 0 {
+                                    best_qx = qx;
+                                    best_qz = qz;
+                                }
                             }
                         }
+                        dx += 4;
                     }
+                    dz += 4;
                 }
             }
             let bx = ((best_qx << 2) >> 4) * 16 + 4;

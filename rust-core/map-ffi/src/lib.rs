@@ -16,6 +16,7 @@ use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use map_core::{ChunkPos, Dimension, PlayerState, PlayerSummary, WorldCache, decode_chunk_batch};
 use map_gen::{
@@ -717,6 +718,7 @@ pub unsafe extern "C" fn rm_render_2d_map(
             None
         };
         let shade_step = (blocks_per_pixel.round() as i32).max(1);
+        let frame_now = Instant::now();
 
         out_slice
             .par_chunks_mut(w * 4)
@@ -782,7 +784,7 @@ pub unsafe extern "C" fn rm_render_2d_map(
 
                     if !used_real {
                         let px_rgba = sample_tiles_with_fallback(
-                            tiles_map, dimension, zoom_level, wx_i64, wz_i64,
+                            tiles_map, dimension, zoom_level, wx_i64, wz_i64, frame_now,
                         );
                         rgb = [px_rgba[0], px_rgba[1], px_rgba[2]];
                     }

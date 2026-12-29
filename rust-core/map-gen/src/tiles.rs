@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use map_core::Dimension;
 use rayon::prelude::*;
@@ -34,11 +35,17 @@ pub struct TileKey {
     pub tile_z: i32,
 }
 
-/// Pre-rendered `TILE_SIZE x TILE_SIZE` RGBA8 tile (`alpha = 255`).
+/// Duration (seconds) over which newly rendered tiles crossfade smoothly onto the map.
+const TILE_FADE_SECS: f32 = 0.22;
+
+/// Pre-rendered `TILE_SIZE x TILE_SIZE` RGBA8 tile (`alpha = 255`) with arrival timestamp for
+/// smooth crossfade animation.
 #[derive(Debug, Clone)]
 pub struct MapTile {
     /// Tightly packed RGBA8 pixel data (`TILE_SIZE * TILE_SIZE * 4` bytes).
     pub rgba: Vec<u8>,
+    /// Timestamp when this tile became visible in the cache.
+    pub arrived_at: Instant,
 }
 
 /// Generates a single `TILE_SIZE x TILE_SIZE` RGBA8 tile with quart deduplication (up to 16x
@@ -135,7 +142,10 @@ pub fn generate_tile(biome_gen: &WorldBiomeGenerator, key: TileKey) -> MapTile {
         }
     }
 
-    MapTile { rgba }
+    MapTile {
+        rgba,
+        arrived_at: Instant::now(),
+    }
 }
 
 #[inline]
@@ -186,6 +196,7 @@ pub struct TileCache {
     queue: Arc<(Mutex<SharedQueue>, Condvar)>,
     completed_rx: Receiver<CompletedBatch>,
     worker: Option<JoinHandle<()>>,
+    last_arrival: Option<Instant>,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -226,6 +237,7 @@ impl TileCache {
             queue,
             completed_rx: rx,
             worker: Some(worker),
+            last_arrival: None,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -248,17 +260,20 @@ impl TileCache {
     /// Returns the number of newly integrated tiles.
     pub fn poll_completed(&mut self) -> usize {
         let current_gen = self.generation.load(Ordering::SeqCst);
+        let now = Instant::now();
         let mut added = 0usize;
         while let Ok(batch) = self.completed_rx.try_recv() {
             if batch.generation != current_gen {
                 continue;
             }
-            for (key, tile) in batch.tiles {
+            for (key, mut tile) in batch.tiles {
+                tile.arrived_at = now;
                 self.in_flight.remove(&key);
                 if self.tiles.insert(key, tile).is_none() {
                     self.lru.push_back(key);
                 }
                 added += 1;
+                self.last_arrival = Some(now);
                 while self.tiles.len() > self.max_tiles {
                     if let Some(oldest) = self.lru.pop_front() {
                         if self.tiles.remove(&oldest).is_some() {
@@ -385,7 +400,7 @@ impl TileCache {
         wx: i64,
         wz: i64,
     ) -> [u8; 4] {
-        sample_tiles_with_fallback(&self.tiles, dimension, zoom_level, wx, wz)
+        sample_tiles_with_fallback(&self.tiles, dimension, zoom_level, wx, wz, Instant::now())
     }
 
     /// Number of tiles currently resident in RAM.
@@ -398,9 +413,13 @@ impl TileCache {
         self.tiles.is_empty()
     }
 
-    /// Number of tiles currently queued or rendering in the background worker.
+    /// Number of tiles currently queued/rendering in background or actively crossfading.
     pub fn pending_count(&self) -> usize {
-        self.in_flight.len()
+        let fading = usize::from(
+            self.last_arrival
+                .is_some_and(|t| t.elapsed().as_secs_f32() < TILE_FADE_SECS),
+        );
+        self.in_flight.len() + fading
     }
 
     /// Cumulative tile cache hits.
@@ -489,7 +508,8 @@ fn spawn_worker(
         .expect("failed to spawn rustmap tile worker thread")
 }
 
-/// Samples an RGBA8 pixel from a `Sync` tile map with automatic coarser parent-tile fallback.
+/// Samples an RGBA8 pixel from a `Sync` tile map with automatic coarser parent-tile fallback and
+/// smooth 220ms crossfade when a freshly generated tile arrives.
 #[inline]
 #[allow(
     clippy::cast_possible_truncation,
@@ -502,6 +522,7 @@ pub fn sample_tiles_with_fallback<S: std::hash::BuildHasher>(
     zoom_level: u8,
     wx: i64,
     wz: i64,
+    now: Instant,
 ) -> [u8; 4] {
     for z in zoom_level..=MAX_ZOOM_LEVEL {
         let step = 1i64 << z;
@@ -518,12 +539,53 @@ pub fn sample_tiles_with_fallback<S: std::hash::BuildHasher>(
             let px = (wx.rem_euclid(span) / step) as usize;
             let py = (wz.rem_euclid(span) / step) as usize;
             let off = (py * TILE_SIZE + px) * 4;
-            return [
-                tile.rgba[off],
-                tile.rgba[off + 1],
-                tile.rgba[off + 2],
-                tile.rgba[off + 3],
-            ];
+            let cur = [tile.rgba[off], tile.rgba[off + 1], tile.rgba[off + 2], 255];
+            let elapsed = now.saturating_duration_since(tile.arrived_at).as_secs_f32();
+            if elapsed < TILE_FADE_SECS {
+                let t = (elapsed / TILE_FADE_SECS).clamp(0.0, 1.0);
+                let ease = t * t * (3.0 - 2.0 * t);
+                let bg = sample_parent_raw(tiles, dimension, z + 1, wx, wz);
+                let inv = 1.0 - ease;
+                return [
+                    (f32::from(bg[0]) * inv + f32::from(cur[0]) * ease) as u8,
+                    (f32::from(bg[1]) * inv + f32::from(cur[1]) * ease) as u8,
+                    (f32::from(bg[2]) * inv + f32::from(cur[2]) * ease) as u8,
+                    255,
+                ];
+            }
+            return cur;
+        }
+    }
+    [14, 20, 34, 255]
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+fn sample_parent_raw<S: std::hash::BuildHasher>(
+    tiles: &HashMap<TileKey, MapTile, S>,
+    dimension: Dimension,
+    start_zoom: u8,
+    wx: i64,
+    wz: i64,
+) -> [u8; 4] {
+    for z in start_zoom..=MAX_ZOOM_LEVEL {
+        let step = 1i64 << z;
+        let span = (TILE_SIZE as i64) * step;
+        let key = TileKey {
+            dimension,
+            zoom_level: z,
+            tile_x: wx.div_euclid(span) as i32,
+            tile_z: wz.div_euclid(span) as i32,
+        };
+        if let Some(tile) = tiles.get(&key) {
+            let px = (wx.rem_euclid(span) / step) as usize;
+            let py = (wz.rem_euclid(span) / step) as usize;
+            let off = (py * TILE_SIZE + px) * 4;
+            return [tile.rgba[off], tile.rgba[off + 1], tile.rgba[off + 2], 255];
         }
     }
     [14, 20, 34, 255]
