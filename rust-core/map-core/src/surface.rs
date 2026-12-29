@@ -137,7 +137,11 @@ impl SurfaceChunk {
 }
 
 /// Extracts the visible top surface of `chunk`, optionally ignoring all blocks above
-/// `max_y_inclusive` (used for dynamic Nether Y-slicing in Phase 3, `None` for full height).
+/// `max_y_inclusive` (used for dynamic Nether Y-slicing, `None` for automatic mode).
+///
+/// For ceiling dimensions (`Dimension::Nether`) when `max_y_inclusive` is `None`, automatically
+/// skips the solid bedrock/netherrack roof (`y <= 122`) until the first air cavity and extracts
+/// the real cave/terrain floor beneath it (Xaero-style Nether map).
 pub fn extract_surface(chunk: &ChunkData, max_y_inclusive: Option<i32>) -> SurfaceChunk {
     let range = chunk.dimension().height_range();
     let ceiling = max_y_inclusive.unwrap_or(i32::MAX);
@@ -145,13 +149,77 @@ pub fn extract_surface(chunk: &ChunkData, max_y_inclusive: Option<i32>) -> Surfa
         return SurfaceChunk::empty(chunk.dimension(), chunk.pos());
     }
 
+    let nether_auto_cave = chunk.dimension().has_ceiling() && max_y_inclusive.is_none();
     let mut cols = Box::new([SurfaceColumn::VOID; SECTION_AREA]);
     for z in 0..SECTION_EDGE {
         for x in 0..SECTION_EDGE {
-            cols[z * SECTION_EDGE + x] = scan_column(chunk, x, z, range.min_y, ceiling);
+            cols[z * SECTION_EDGE + x] = if nether_auto_cave {
+                scan_nether_cave_column(chunk, x, z, range.min_y, 122)
+            } else {
+                scan_column(chunk, x, z, range.min_y, ceiling)
+            };
         }
     }
     SurfaceChunk::from_columns(chunk.dimension(), chunk.pos(), cols)
+}
+
+fn scan_nether_cave_column(
+    chunk: &ChunkData,
+    x: usize,
+    z: usize,
+    min_y: i32,
+    roof_start_y: i32,
+) -> SurfaceColumn {
+    let mut saw_air = false;
+    let mut top_hit: Option<(i32, VoxelMaterial)> = None;
+
+    for world_y in (min_y..=roof_start_y).rev() {
+        let sec_y = world_y >> 4;
+        let mat = match chunk.section(sec_y) {
+            Some(sec) => {
+                let local_y = usize::try_from(world_y & 15).unwrap_or(0);
+                sec.voxels.get(x, local_y, z)
+            }
+            None => VoxelMaterial::AIR,
+        };
+
+        if !saw_air {
+            if !mat.is_visible() {
+                saw_air = true;
+            }
+        } else if mat.is_visible() {
+            top_hit = Some((world_y, mat));
+            break;
+        }
+    }
+
+    let Some((top_y, top_mat)) = top_hit else {
+        // Solid wall column with no open cavern — show darkened mid-level slice so walls remain
+        // clearly distinguishable from open caverns without turning the whole map bedrock-gray.
+        if let Some(sec) = chunk.section(4) {
+            let mat = sec.voxels.get(x, 0, z);
+            if mat.is_visible() {
+                let red = ((mat.rgba & 0xFF) * 65) / 100;
+                let green = (((mat.rgba >> 8) & 0xFF) * 65) / 100;
+                let blue = (((mat.rgba >> 16) & 0xFF) * 65) / 100;
+                let dark_rgba = 0xFF00_0000 | (blue << 16) | (green << 8) | red;
+                return SurfaceColumn::new(64, 64, dark_rgba, 0, mat.is_fluid());
+            }
+        }
+        return SurfaceColumn::VOID;
+    };
+
+    let light_self = chunk.block_light_at(x, top_y, z);
+    let light_above = chunk.block_light_at(x, top_y + 1, z);
+    let block_light = top_mat.emission.max(light_self).max(light_above);
+
+    SurfaceColumn::new(
+        i16::try_from(top_y).unwrap_or(COLUMN_VOID_Y),
+        i16::try_from(top_y).unwrap_or(COLUMN_VOID_Y),
+        top_mat.rgba,
+        block_light,
+        top_mat.is_fluid(),
+    )
 }
 
 fn scan_column(chunk: &ChunkData, x: usize, z: usize, min_y: i32, ceiling: i32) -> SurfaceColumn {

@@ -549,6 +549,23 @@ fn structure_footprint_valid(
                     !is_water_biome(s.biome_id) && !matches!(n, "swamp" | "mangrove_swamp")
                 })
         }
+        StructureKind::EndCity => {
+            // Vanilla EndCityStructure requires surface height >= 60 (high plateaus in
+            // end_highlands). Reject low end_midlands and tiny isolated islands.
+            if center_name != "end_highlands" || center_sample.relief < 0.30 {
+                return false;
+            }
+            let highland_neighbors = [(-8, 0), (8, 0), (0, -8), (0, 8)]
+                .into_iter()
+                .filter(|&(dx, dz)| {
+                    matches!(
+                        biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
+                        "end_highlands" | "end_midlands"
+                    )
+                })
+                .count();
+            highland_neighbors >= 3
+        }
         _ => true,
     }
 }
@@ -636,10 +653,10 @@ fn scan_nether_center_out(
             cached
         } else {
             let (cx, cz) = potential_chunk(seed, rx, rz, spec);
-            let mut rng = region_rng(seed, rx, rz, spec.salt);
-            let _ = rng.next_int_bound(spec.spacing - spec.separation);
-            let _ = rng.next_int_bound(spec.spacing - spec.separation);
-            let is_fortress = rng.next_int_bound(5) < 2;
+            // Exact vanilla ChunkGenerator weighted pick for nether_complexes:
+            // WorldgenRandom.setLargeFeatureSeed(seed, cx, cz) -> nextInt(5) < 2 => Fortress, else Bastion.
+            let mut pick_rng = LegacyRandom::from_large_feature_seed(seed, cx, cz);
+            let is_fortress = pick_rng.next_int_bound(5) < 2;
 
             let bx = cx * 16 + 8;
             let bz = cz * 16 + 8;

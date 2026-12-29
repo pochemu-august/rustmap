@@ -315,6 +315,15 @@ impl LegacyRandom {
         Self { seed: s }
     }
 
+    /// Exact `net.minecraft.world.level.levelgen.WorldgenRandom.setLargeFeatureSeed(seed, cx, cz)`.
+    pub fn from_large_feature_seed(seed: i64, chunk_x: i32, chunk_z: i32) -> Self {
+        let mut rng = Self::new(seed);
+        let a = rng.next_i64();
+        let b = rng.next_i64();
+        let mixed = i64::from(chunk_x).wrapping_mul(a) ^ i64::from(chunk_z).wrapping_mul(b) ^ seed;
+        Self::new(mixed)
+    }
+
     #[inline]
     fn next(&mut self, bits: u32) -> i32 {
         self.seed = self.seed.wrapping_mul(Self::MULT).wrapping_add(Self::ADD) & Self::MASK;

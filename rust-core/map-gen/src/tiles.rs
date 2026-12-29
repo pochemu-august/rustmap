@@ -11,6 +11,7 @@ use map_core::Dimension;
 use rayon::prelude::*;
 
 use crate::biome_colors::{biome_rgb, is_water_biome};
+use crate::biome_table::BIOME_THE_END;
 use crate::climate::{BiomeSample, WorldBiomeGenerator};
 
 /// Side length of each cached RGBA8 map tile in pixels (`128 x 128 x 4 = 64 KiB`).
@@ -86,10 +87,27 @@ pub fn generate_tile(biome_gen: &WorldBiomeGenerator, key: TileKey) -> MapTile {
     for py in 0..TILE_SIZE {
         let row_off = py * TILE_SIZE;
         let nw_row = py.saturating_sub(grad_step) * TILE_SIZE;
+        let world_z = base_z + (py as i64) * step;
         for px in 0..TILE_SIZE {
             let idx = row_off + px;
             let biome_id = biomes[idx];
-            let [r, g, b] = biome_rgb(biome_id);
+            let [r, g, b] = if key.dimension == Dimension::End && biome_id == BIOME_THE_END {
+                // In The End, biome `the_end` spans r <= 1024 blocks, but only the central dragon
+                // island (r <= ~110) is solid land; 110 < r < 1024 is the inner void ring.
+                let world_x = base_x + (px as i64) * step;
+                let dist_sq = world_x
+                    .saturating_mul(world_x)
+                    .saturating_add(world_z.saturating_mul(world_z));
+                if dist_sq <= 112 * 112 {
+                    [224, 218, 156]
+                } else if (1008 * 1008..=1024 * 1024).contains(&dist_sq) {
+                    [44, 36, 68]
+                } else {
+                    [24, 20, 38]
+                }
+            } else {
+                biome_rgb(biome_id)
+            };
 
             let mult = if is_water_biome(biome_id) {
                 // Clean, calm water without noisy shading artifacts.

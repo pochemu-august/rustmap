@@ -52,8 +52,7 @@ public final class WorldMapScreen extends Screen {
                     | StructurePin.bit(StructurePin.WOODLAND_MANSION)
                     | StructurePin.bit(StructurePin.ANCIENT_CITY)
                     | StructurePin.bit(StructurePin.NETHER_FORTRESS)
-                    | StructurePin.bit(StructurePin.BASTION_REMNANT)
-                    | StructurePin.bit(StructurePin.END_CITY);
+                    | StructurePin.bit(StructurePin.BASTION_REMNANT);
     private static final long STRUCTURE_QUERY_MIN_INTERVAL_NANOS = 120_000_000L;
 
     // Unified Obsidian Dark Design Tokens (identical across toolbar, drawer, tooltips, and RMB menu)
@@ -150,7 +149,8 @@ public final class WorldMapScreen extends Screen {
     private int btnNoneY;
     private int btnNoneW;
 
-    // Right-click context menu state
+    // Map drag & right-click context menu state
+    private boolean mapDragging;
     private boolean rmbPressed;
     private boolean rmbDragged;
     private double rmbDownX;
@@ -217,6 +217,9 @@ public final class WorldMapScreen extends Screen {
     protected void init() {
         super.init();
         this.lastFrameNanos = System.nanoTime();
+        this.mapDragging = false;
+        this.rmbPressed = false;
+        this.rmbDragged = false;
         computeToolbarLayout();
 
         this.searchBox = new EditBox(
@@ -1219,6 +1222,7 @@ public final class WorldMapScreen extends Screen {
             if (this.searchBox != null) {
                 this.searchBox.setFocused(false);
             }
+            this.mapDragging = true;
             return true;
         }
         if (event.isRightMouse()) {
@@ -1228,11 +1232,18 @@ public final class WorldMapScreen extends Screen {
             this.rmbDownY = event.y();
             return true;
         }
+        if (event.isMiddleMouse()) {
+            this.mapDragging = true;
+            return true;
+        }
         return super.mouseClicked(event, isDoubleClick);
     }
 
     @Override
     public boolean mouseReleased(MouseButtonEvent event) {
+        if (event.isLeftMouse() || event.isMiddleMouse()) {
+            this.mapDragging = false;
+        }
         if (event.isRightMouse() && this.rmbPressed) {
             this.rmbPressed = false;
             if (!this.rmbDragged && !isPointerOverUi(event.x(), event.y(), activeDimensionId())) {
@@ -1259,7 +1270,12 @@ public final class WorldMapScreen extends Screen {
                 this.rmbDragged = true;
             }
         }
-        if (event.isLeftMouse() || event.isRightMouse() || event.isMiddleMouse()) {
+        if ((event.isLeftMouse() || event.isMiddleMouse()) && this.mapDragging) {
+            this.ctxMenuOpen = false;
+            this.camera.panScreenDrag(dragX, dragY);
+            return true;
+        }
+        if (event.isRightMouse() && this.rmbPressed) {
             if (isPointerOverUi(event.x(), event.y(), activeDimensionId())) {
                 return false;
             }
