@@ -315,7 +315,7 @@ pub fn find_structures_cached(
             if active_specs.is_empty() {
                 return out;
             }
-            let per_kind_cap = (max_results / active_specs.len()).max(24);
+            let per_kind_cap = (max_results / active_specs.len()).max(48);
             for spec in active_specs {
                 let remaining = max_results.saturating_sub(out.len());
                 if remaining == 0 {
@@ -556,23 +556,12 @@ fn structure_footprint_valid(
     bz: i32,
 ) -> bool {
     if kind == StructureKind::AncientCity {
-        // Ancient Cities generate at y = -51 (climate depth ≈ 1.1) strictly in `deep_dark`.
-        let center = biome_name(
-            biome_gen
-                .sample_overworld_block_at_depth(bx, bz, 1.1)
-                .biome_id,
-        );
-        if center != "deep_dark" {
+        // Ancient Cities generate at y = -51 strictly in `deep_dark` (erosion <= -0.375).
+        if !biome_gen.is_deep_dark_at(bx, bz) {
             return false;
         }
-        // Require surrounding deep_dark footprint (16-block radius) so tiny sculk pockets are ignored.
         for (dx, dz) in [(-16, 0), (16, 0), (0, -16), (0, 16)] {
-            let nb = biome_name(
-                biome_gen
-                    .sample_overworld_block_at_depth(bx + dx, bz + dz, 1.1)
-                    .biome_id,
-            );
-            if nb != "deep_dark" {
+            if !biome_gen.is_deep_dark_at(bx + dx, bz + dz) {
                 return false;
             }
         }
@@ -588,21 +577,37 @@ fn structure_footprint_valid(
     // Footprint corner checks mirror vanilla SinglePieceStructure / OceanMonument / Mansion checks
     // that abort generation when corners fall into rivers, oceans, or incompatible edge biomes.
     match kind {
-        StructureKind::DesertPyramid => [(-10, -10), (10, -10), (-10, 10), (10, 10)]
-            .into_iter()
-            .all(|(dx, dz)| {
-                biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id) == "desert"
-            }),
-        StructureKind::JungleTemple => {
-            [(-8, -8), (8, -8), (-8, 8), (8, 8)]
-                .into_iter()
-                .all(|(dx, dz)| {
-                    matches!(
-                        biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
-                        "jungle" | "bamboo_jungle"
-                    )
-                })
-        }
+        StructureKind::DesertPyramid => [
+            (-14, -14),
+            (14, -14),
+            (-14, 14),
+            (14, 14),
+            (-14, 0),
+            (14, 0),
+            (0, -14),
+            (0, 14),
+        ]
+        .into_iter()
+        .all(|(dx, dz)| {
+            biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id) == "desert"
+        }),
+        StructureKind::JungleTemple => [
+            (-12, -12),
+            (12, -12),
+            (-12, 12),
+            (12, 12),
+            (-12, 0),
+            (12, 0),
+            (0, -12),
+            (0, 12),
+        ]
+        .into_iter()
+        .all(|(dx, dz)| {
+            matches!(
+                biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
+                "jungle" | "bamboo_jungle"
+            )
+        }),
         StructureKind::SwampHut => {
             [(-4, -4), (4, -4), (-4, 4), (4, 4)]
                 .into_iter()
@@ -895,12 +900,11 @@ pub fn find_nearest_biome(
     let is_deep_dark = dimension == Dimension::Overworld && target_biome == "deep_dark";
 
     let matches_at = |bx: i32, bz: i32| -> bool {
-        let sample = if is_deep_dark {
-            biome_gen.sample_overworld_block_at_depth(bx, bz, 1.1)
+        if is_deep_dark {
+            biome_gen.is_deep_dark_at(bx, bz)
         } else {
-            biome_gen.sample_block(dimension, bx, bz)
-        };
-        biome_name(sample.biome_id) == target_biome
+            biome_name(biome_gen.sample_block(dimension, bx, bz).biome_id) == target_biome
+        }
     };
 
     if matches_at(center_x, center_z) {
@@ -969,31 +973,46 @@ fn collect_strongholds_in_bounds(
                 + (rng.next_double() - 0.5) * (DISTANCE * 2.5);
             let cx = (angle.cos() * dist_chunks).round() as i32;
             let cz = (angle.sin() * dist_chunks).round() as i32;
-            let mut bx = cx * 16 + 8;
-            let mut bz = cz * 16 + 8;
 
-            // Snap to nearest land biome within 112 blocks (mirrors findBiomeHorizontal).
-            if is_water_biome(
-                biome_gen
-                    .sample_block(Dimension::Overworld, bx, bz)
-                    .biome_id,
-            ) {
-                'snap: for r in (16..=112).step_by(16) {
-                    for (dx, dz) in [(r, 0), (-r, 0), (0, r), (0, -r), (r, r), (-r, -r)] {
-                        let sx = bx + dx;
-                        let sz = bz + dz;
-                        if !is_water_biome(
-                            biome_gen
-                                .sample_block(Dimension::Overworld, sx, sz)
-                                .biome_id,
-                        ) {
-                            bx = (sx >> 4) * 16 + 8;
-                            bz = (sz >> 4) * 16 + 8;
-                            break 'snap;
+            // Exact vanilla BiomeSource.findBiomeHorizontal(cx*16+8, 0, cz*16+8, 112, #stronghold_biased_to, rng):
+            // Consumes the same `rng` via reservoir sampling so all 128 rings stay synchronized.
+            let qx0 = (cx * 16 + 8) >> 2;
+            let qz0 = (cz * 16 + 8) >> 2;
+            let mut found = 0i32;
+            let mut best_qx = qx0;
+            let mut best_qz = qz0;
+            for r in 0i32..=28 {
+                for dz in -r..=r {
+                    let on_z_edge = dz.abs() == r;
+                    for dx in -r..=r {
+                        if !on_z_edge && dx.abs() != r {
+                            continue;
+                        }
+                        let qx = qx0 + dx;
+                        let qz = qz0 + dz;
+                        let s = biome_gen.sample_quart(Dimension::Overworld, qx, qz);
+                        if !is_water_biome(s.biome_id)
+                            && !matches!(
+                                biome_name(s.biome_id),
+                                "beach"
+                                    | "snowy_beach"
+                                    | "stony_shore"
+                                    | "swamp"
+                                    | "mangrove_swamp"
+                                    | "mushroom_fields"
+                            )
+                        {
+                            found += 1;
+                            if rng.next_int_bound(found) == 0 {
+                                best_qx = qx;
+                                best_qz = qz;
+                            }
                         }
                     }
                 }
             }
+            let bx = ((best_qx << 2) >> 4) * 16 + 4;
+            let bz = ((best_qz << 2) >> 4) * 16 + 4;
 
             list.push(StructurePin {
                 block_x: bx,
@@ -1183,7 +1202,7 @@ mod tests {
         assert!(ow.iter().any(|p| p.kind == StructureKind::Village));
         assert!(ow.iter().any(|p| p.kind != StructureKind::Village));
 
-        // Nearest village search works cleanly.
+        // Nearest village & deep_dark searches work cleanly.
         let nearest = find_nearest_structure(
             &biome_gen,
             Dimension::Overworld,
@@ -1193,6 +1212,21 @@ mod tests {
             16_000,
         );
         assert!(nearest.is_some());
+        assert!(
+            find_nearest_structure(
+                &biome_gen,
+                Dimension::Overworld,
+                0,
+                0,
+                StructureKind::AncientCity.bit(),
+                16_000,
+            )
+            .is_some()
+        );
+        assert!(
+            find_nearest_biome(&biome_gen, Dimension::Overworld, 0, 0, "deep_dark", 16_000)
+                .is_some()
+        );
 
         let nether = find_structures_in_bounds(
             &biome_gen,

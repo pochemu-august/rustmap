@@ -33,8 +33,8 @@ import net.minecraft.world.level.material.MapColor;
  */
 @Environment(EnvType.CLIENT)
 public final class LoadedChunkExtractor {
-    /** Per-tick extraction budget (4 chunks/tick = 80 chunks/sec at 20 TPS, zero stutter). */
-    public static final int MAX_CHUNKS_PER_TICK = 4;
+    /** Default per-tick extraction budget (8 chunks/tick = 160 chunks/sec at 20 TPS). */
+    public static final int MAX_CHUNKS_PER_TICK = 8;
     /** Discovery radius (in chunks) scanned around the player for pre-loaded spawn chunks. */
     public static final int DISCOVERY_RADIUS = 10;
     /** Interval (in client ticks) between automatic re-snapshots of the player's current chunk. */
@@ -100,7 +100,8 @@ public final class LoadedChunkExtractor {
             NativeBridge bridge,
             WorldMapDiskStorage diskStorage,
             int playerChunkX,
-            int playerChunkZ
+            int playerChunkZ,
+            int maxChunksThisTick
     ) {
         ensureSameDimension(level);
         int dimId = resolveDimensionId(bridge, this.trackedDimensionKey);
@@ -125,11 +126,12 @@ public final class LoadedChunkExtractor {
         BlockColors blockColors = client.getBlockColors();
         this.batchWriter.reset();
 
+        int budget = Math.max(1, maxChunksThisTick);
         int attempts = 0;
-        int maxAttempts = Math.min(this.pendingQueue.size(), MAX_CHUNKS_PER_TICK * 4);
+        int maxAttempts = Math.min(this.pendingQueue.size(), budget * 4);
         List<Long> deferred = null;
 
-        while (this.batchWriter.chunkCount() < MAX_CHUNKS_PER_TICK
+        while (this.batchWriter.chunkCount() < budget
                 && !this.pendingQueue.isEmpty()
                 && attempts < maxAttempts) {
             attempts++;

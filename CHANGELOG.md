@@ -2,6 +2,18 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [0.5.1] - 2026-12-29
+
+### Fixed
+- **Ancient City & Deep Dark restored:** Added exact vanilla underground `deep_dark` check (`erosion <= -0.375` under continental land at `y = -51`) in `WorldBiomeGenerator::is_deep_dark_at`, fixing missing Ancient City pins and Deep Dark biome search.
+- **Stronghold 128-ring RNG synchronization:** Implemented exact vanilla `BiomeSource.findBiomeHorizontal` reservoir sampling on the shared ring `LegacyRandom` so all 128 strongholds stay synchronized across rings.
+- **Structure zoom clustering & Temple accuracy:** Expanded `DesertPyramid` (`±14`) and `JungleTemple` (`±12`) 8-point footprint checks, raised viewport structure quota to 640 (`per_kind >= 48`), and tiered dense structures (`Shipwreck`, `RuinedPortal`, `TrialChambers`, `Igloo`) to `<= 8 b/px` to prevent center-screen clustering.
+
+### Added
+- **Drawer scrollbar:** Sleek 3px obsidian scrollbar in Structures, Biomes, and Waypoints tabs whenever lists overflow.
+- **Delete death points:** Death points now appear in the `Points` tab with `[TP]` and `[×]` delete buttons (persisted & suppressed from re-adding via vanilla `lastDeathLocation`).
+- **Smooth map open fade-in & faster loading:** 180ms eased fade-in veil on screen open, larger tile worker batches (`20`), and boosted chunk extraction (`16/tick`) & disk cache restore (`48/tick`) while the map screen is open.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

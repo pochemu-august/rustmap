@@ -46,8 +46,14 @@ public final class WorldMapScreen extends Screen {
     private static final Logger LOGGER = LoggerFactory.getLogger(RustMapClient.MOD_ID);
     private static final double KEY_PAN_PIXELS_PER_SEC = 440.0;
     private static final double KEY_ZOOM_PER_SEC = 2.6;
+    private static final double DENSE_STRUCTURE_MAX_BPP = 8.0;
     private static final double COMMON_STRUCTURE_MAX_BPP = 20.0;
     private static final double RARE_STRUCTURE_MAX_BPP = 56.0;
+    private static final int DENSE_STRUCTURES_MASK =
+            StructurePin.bit(StructurePin.SHIPWRECK)
+                    | StructurePin.bit(StructurePin.RUINED_PORTAL)
+                    | StructurePin.bit(StructurePin.TRIAL_CHAMBERS)
+                    | StructurePin.bit(StructurePin.IGLOO);
     private static final int RARE_STRUCTURES_MASK =
             StructurePin.bit(StructurePin.OCEAN_MONUMENT)
                     | StructurePin.bit(StructurePin.WOODLAND_MANSION)
@@ -56,6 +62,7 @@ public final class WorldMapScreen extends Screen {
                     | StructurePin.bit(StructurePin.NETHER_FORTRESS)
                     | StructurePin.bit(StructurePin.BASTION_REMNANT);
     private static final long STRUCTURE_QUERY_MIN_INTERVAL_NANOS = 120_000_000L;
+    private static final long OPEN_FADE_DURATION_NANOS = 180_000_000L;
 
     // Unified Obsidian Dark Design Tokens
     private static final int COL_PANEL_BG = 0xEE0B0D12;
@@ -138,6 +145,7 @@ public final class WorldMapScreen extends Screen {
     private final Consumer<Boolean> onShowDeathsChanged;
     private final Consumer<Boolean> onShowDetailsChanged;
     private final Runnable onWaypointsChanged;
+    private final Consumer<DeathPoint> onDeleteDeath;
 
     private boolean showRealChunks;
     private boolean showChunkGrid;
@@ -149,6 +157,7 @@ public final class WorldMapScreen extends Screen {
     private boolean drawerOpen;
     private int activeTab = TAB_STRUCTURES;
     private int drawerScroll;
+    private long openTimeNanos;
     private long lastFrameNanos;
     private String lastRenderErrorKey = "";
     private String statusToast = "";
@@ -231,7 +240,8 @@ public final class WorldMapScreen extends Screen {
             Consumer<Boolean> onShowSpawnChanged,
             Consumer<Boolean> onShowDeathsChanged,
             Consumer<Boolean> onShowDetailsChanged,
-            Runnable onWaypointsChanged
+            Runnable onWaypointsChanged,
+            Consumer<DeathPoint> onDeleteDeath
     ) {
         super(Component.translatable("screen.rustmap.title"));
         this.bridge = bridge;
@@ -257,12 +267,14 @@ public final class WorldMapScreen extends Screen {
         this.onShowDeathsChanged = onShowDeathsChanged;
         this.onShowDetailsChanged = onShowDetailsChanged;
         this.onWaypointsChanged = onWaypointsChanged;
+        this.onDeleteDeath = onDeleteDeath;
     }
 
     @Override
     protected void init() {
         super.init();
-        this.lastFrameNanos = System.nanoTime();
+        this.openTimeNanos = System.nanoTime();
+        this.lastFrameNanos = this.openTimeNanos;
         this.mapDragging = false;
         this.rmbPressed = false;
         this.rmbDragged = false;
@@ -433,9 +445,14 @@ public final class WorldMapScreen extends Screen {
         if (this.activeSeed.isPresent()
                 && this.structureMask != 0
                 && currentBpp <= RARE_STRUCTURE_MAX_BPP) {
-            int effectiveMask = currentBpp <= COMMON_STRUCTURE_MAX_BPP
-                    ? this.structureMask
-                    : (this.structureMask & RARE_STRUCTURES_MASK);
+            int effectiveMask;
+            if (currentBpp <= DENSE_STRUCTURE_MAX_BPP) {
+                effectiveMask = this.structureMask;
+            } else if (currentBpp <= COMMON_STRUCTURE_MAX_BPP) {
+                effectiveMask = this.structureMask & ~DENSE_STRUCTURES_MASK;
+            } else {
+                effectiveMask = this.structureMask & RARE_STRUCTURES_MASK;
+            }
             if (effectiveMask != 0) {
                 hovered = renderStructureIcons(guiGraphics, dimId, effectiveMask, now, mouseX, mouseY, pointerOverUi);
             }
@@ -497,6 +514,17 @@ public final class WorldMapScreen extends Screen {
 
         // Render active EditBox (searchBox or wpNameBox) on top of its frame.
         super.extractRenderState(guiGraphics);
+
+        // Smooth 180ms fade-in veil on screen open to mask initial tile warmup seamlessly.
+        long openElapsed = now - this.openTimeNanos;
+        if (openElapsed >= 0L && openElapsed < OPEN_FADE_DURATION_NANOS) {
+            double progress = (double) openElapsed / OPEN_FADE_DURATION_NANOS;
+            double eased = 1.0 - progress * progress;
+            int alpha = (int) Math.round(eased * 210.0);
+            if (alpha > 2) {
+                guiGraphics.fill(0, 0, this.width, this.height, (alpha << 24) | 0x080A0F);
+            }
+        }
     }
 
     private HoveredMarker renderStructureIcons(
@@ -538,7 +566,7 @@ public final class WorldMapScreen extends Screen {
                     this.lastStructMinZ,
                     this.lastStructMaxZ,
                     effectiveMask,
-                    256
+                    640
             );
         }
 
@@ -951,6 +979,7 @@ public final class WorldMapScreen extends Screen {
             );
             y += ROW_H;
         }
+        drawScrollbar(guiGraphics, listTop, listBottom, kinds.size(), visibleRows, this.drawerScroll);
 
         // Fixed bottom overlays: Spawn, Deaths, Chunk Grid, Slime Chunks (Overworld)
         int ovY = listBottom + 2;
@@ -1010,6 +1039,7 @@ public final class WorldMapScreen extends Screen {
             );
             y += ROW_H;
         }
+        drawScrollbar(guiGraphics, listTop, listBottom, biomes.size(), visibleRows, this.drawerScroll);
     }
 
     private void renderWaypointsTab(
@@ -1020,48 +1050,72 @@ public final class WorldMapScreen extends Screen {
             int mouseY
     ) {
         List<Waypoint> dimWaypoints = waypointsForDimension(dimKey);
+        List<DeathPoint> dimDeaths = deathsForDimension(dimKey);
+        int totalRows = dimWaypoints.size() + dimDeaths.size();
+
         int listTop = DRAWER_Y + TAB_H + 6;
         int addBtnH = 20;
         int listBottom = DRAWER_Y + drawerH - addBtnH - 10;
-        int visibleRows = Math.max(1, (listBottom - listTop) / (ROW_H + 2));
-        int maxScroll = Math.max(0, dimWaypoints.size() - visibleRows);
+        int rowH = ROW_H + 2;
+        int visibleRows = Math.max(1, (listBottom - listTop) / rowH);
+        int maxScroll = Math.max(0, totalRows - visibleRows);
         this.drawerScroll = Math.max(0, Math.min(this.drawerScroll, maxScroll));
 
-        if (dimWaypoints.isEmpty()) {
+        if (totalRows == 0) {
             Component empty = Component.translatable("screen.rustmap.wp_empty");
             guiGraphics.text(this.font, empty, DRAWER_X + 10, listTop + 10, COL_TEXT_SECONDARY, false);
         } else {
             int y = listTop;
-            for (int i = this.drawerScroll; i < Math.min(dimWaypoints.size(), this.drawerScroll + visibleRows); i++) {
-                Waypoint wp = dimWaypoints.get(i);
-                int rowH = ROW_H + 2;
-                boolean hover = isInside(mouseX, mouseY, DRAWER_X + 4, y, DRAWER_W - 8, rowH);
+            int endIdx = Math.min(totalRows, this.drawerScroll + visibleRows);
+            for (int i = this.drawerScroll; i < endIdx; i++) {
+                boolean hover = isInside(mouseX, mouseY, DRAWER_X + 4, y, DRAWER_W - 10, rowH);
                 if (hover) {
-                    guiGraphics.fill(DRAWER_X + 4, y, DRAWER_X + DRAWER_W - 4, y + rowH, COL_BTN_HOVER);
+                    guiGraphics.fill(DRAWER_X + 4, y, DRAWER_X + DRAWER_W - 6, y + rowH, COL_BTN_HOVER);
                 }
-                guiGraphics.fill(DRAWER_X + 4, y + 3, DRAWER_X + 6, y + rowH - 3, wp.color());
-                drawScaledItem(guiGraphics, wp.iconStack(), DRAWER_X + 9, y + 5, 0.75f);
-                String label = wp.name();
-                if (this.font.width(label) > 102) {
-                    label = this.font.plainSubstrByWidth(label, 96) + "..";
-                }
-                guiGraphics.text(this.font, label, DRAWER_X + 26, y + 7,
-                        wp.visible() ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
-
-                // Action buttons on right: [TP] [V] [X]
-                int delX = DRAWER_X + DRAWER_W - 20;
+                int delX = DRAWER_X + DRAWER_W - 22;
                 int visX = delX - 18;
                 int tpX = visX - 22;
-                drawMiniAction(guiGraphics, tpX, y + 4, 20, 14, "TP",
-                        isInside(mouseX, mouseY, tpX, y + 4, 20, 14), COL_TEXT_PRIMARY);
-                drawMiniAction(guiGraphics, visX, y + 4, 16, 14, wp.visible() ? "●" : "○",
-                        isInside(mouseX, mouseY, visX, y + 4, 16, 14),
-                        wp.visible() ? wp.color() : COL_TEXT_SECONDARY);
-                drawMiniAction(guiGraphics, delX, y + 4, 14, 14, "×",
-                        isInside(mouseX, mouseY, delX, y + 4, 14, 14), COL_DEATH_ACCENT);
 
+                if (i < dimWaypoints.size()) {
+                    Waypoint wp = dimWaypoints.get(i);
+                    guiGraphics.fill(DRAWER_X + 4, y + 3, DRAWER_X + 6, y + rowH - 3, wp.color());
+                    drawScaledItem(guiGraphics, wp.iconStack(), DRAWER_X + 9, y + 5, 0.75f);
+                    String label = wp.name();
+                    if (this.font.width(label) > 98) {
+                        label = this.font.plainSubstrByWidth(label, 92) + "..";
+                    }
+                    guiGraphics.text(this.font, label, DRAWER_X + 26, y + 7,
+                            wp.visible() ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
+
+                    drawMiniAction(guiGraphics, tpX, y + 4, 20, 14, "TP",
+                            isInside(mouseX, mouseY, tpX, y + 4, 20, 14), COL_TEXT_PRIMARY);
+                    drawMiniAction(guiGraphics, visX, y + 4, 16, 14, wp.visible() ? "●" : "○",
+                            isInside(mouseX, mouseY, visX, y + 4, 16, 14),
+                            wp.visible() ? wp.color() : COL_TEXT_SECONDARY);
+                    drawMiniAction(guiGraphics, delX, y + 4, 14, 14, "×",
+                            isInside(mouseX, mouseY, delX, y + 4, 14, 14), COL_DEATH_ACCENT);
+                } else {
+                    int deathIdx = i - dimWaypoints.size();
+                    DeathPoint dp = dimDeaths.get(deathIdx);
+                    guiGraphics.fill(DRAWER_X + 4, y + 3, DRAWER_X + 6, y + rowH - 3, COL_DEATH_ACCENT);
+                    drawScaledItem(guiGraphics, ICON_DEATH, DRAWER_X + 9, y + 5, 0.75f);
+                    String label = Component.translatable("screen.rustmap.death_point").getString()
+                            + (deathIdx > 0 ? " #" + (deathIdx + 1) : "")
+                            + " (" + dp.x() + ", " + dp.z() + ")";
+                    if (this.font.width(label) > 116) {
+                        label = this.font.plainSubstrByWidth(label, 110) + "..";
+                    }
+                    guiGraphics.text(this.font, label, DRAWER_X + 26, y + 7, COL_TEXT_SECONDARY, true);
+
+                    int dTpX = delX - 24;
+                    drawMiniAction(guiGraphics, dTpX, y + 4, 20, 14, "TP",
+                            isInside(mouseX, mouseY, dTpX, y + 4, 20, 14), COL_TEXT_PRIMARY);
+                    drawMiniAction(guiGraphics, delX, y + 4, 14, 14, "×",
+                            isInside(mouseX, mouseY, delX, y + 4, 14, 14), COL_DEATH_ACCENT);
+                }
                 y += rowH;
             }
+            drawScrollbar(guiGraphics, listTop, listBottom, totalRows, visibleRows, this.drawerScroll);
         }
 
         // "+ New Waypoint" button at bottom
@@ -1073,6 +1127,27 @@ public final class WorldMapScreen extends Screen {
         guiGraphics.text(this.font, addLabel,
                 DRAWER_X + (DRAWER_W - this.font.width(addLabel)) / 2,
                 addY + 6, COL_TEXT_PRIMARY, true);
+    }
+
+    /** Draws a sleek 3px obsidian scrollbar when list content exceeds visible rows. */
+    private static void drawScrollbar(
+            GuiGraphicsExtractor guiGraphics,
+            int topY,
+            int bottomY,
+            int totalItems,
+            int visibleRows,
+            int scrollOffset
+    ) {
+        if (totalItems <= visibleRows || bottomY <= topY + 8) {
+            return;
+        }
+        int trackX = DRAWER_X + DRAWER_W - 5;
+        int trackH = bottomY - topY - 4;
+        guiGraphics.fill(trackX, topY + 2, trackX + 3, topY + 2 + trackH, COL_SWITCH_OFF);
+        int thumbH = Math.max(16, (trackH * visibleRows) / totalItems);
+        int maxScroll = Math.max(1, totalItems - visibleRows);
+        int thumbY = topY + 2 + ((trackH - thumbH) * scrollOffset) / maxScroll;
+        guiGraphics.fill(trackX, thumbY, trackX + 3, thumbY + thumbH, COL_BORDER_ACTIVE);
     }
 
     private void drawMiniAction(
@@ -1304,6 +1379,16 @@ public final class WorldMapScreen extends Screen {
         for (Waypoint wp : this.waypoints) {
             if (wp.dimensionKey().equals(dimKey)) {
                 list.add(wp);
+            }
+        }
+        return list;
+    }
+
+    private List<DeathPoint> deathsForDimension(String dimKey) {
+        List<DeathPoint> list = new ArrayList<>();
+        for (DeathPoint dp : this.deathPoints) {
+            if (dp.dimensionKey().equals(dimKey)) {
+                list.add(dp);
             }
         }
         return list;
@@ -1723,35 +1808,51 @@ public final class WorldMapScreen extends Screen {
             return true;
         }
         List<Waypoint> dimWaypoints = waypointsForDimension(dimKey);
+        List<DeathPoint> dimDeaths = deathsForDimension(dimKey);
+        int totalRows = dimWaypoints.size() + dimDeaths.size();
         int rowH = ROW_H + 2;
         int idx = this.drawerScroll + (int) ((my - listTop) / rowH);
-        if (idx < 0 || idx >= dimWaypoints.size()) {
+        if (idx < 0 || idx >= totalRows) {
             return true;
         }
 
-        Waypoint wp = dimWaypoints.get(idx);
-        int delX = DRAWER_X + DRAWER_W - 20;
-        int visX = delX - 18;
-        int tpX = visX - 22;
-
+        int delX = DRAWER_X + DRAWER_W - 22;
         playClickSound();
-        if (mx >= delX) {
-            this.waypoints.removeIf(w -> w.id().equals(wp.id()));
-            this.onWaypointsChanged.run();
-        } else if (mx >= visX) {
-            for (int i = 0; i < this.waypoints.size(); i++) {
-                if (this.waypoints.get(i).id().equals(wp.id())) {
-                    this.waypoints.set(i, wp.withVisible(!wp.visible()));
-                    break;
+        if (idx < dimWaypoints.size()) {
+            Waypoint wp = dimWaypoints.get(idx);
+            int visX = delX - 18;
+            int tpX = visX - 22;
+            if (mx >= delX) {
+                this.waypoints.removeIf(w -> w.id().equals(wp.id()));
+                this.onWaypointsChanged.run();
+            } else if (mx >= visX) {
+                for (int i = 0; i < this.waypoints.size(); i++) {
+                    if (this.waypoints.get(i).id().equals(wp.id())) {
+                        this.waypoints.set(i, wp.withVisible(!wp.visible()));
+                        break;
+                    }
+                }
+                this.onWaypointsChanged.run();
+            } else if (mx >= tpX) {
+                teleportTo(wp.x(), wp.z());
+            } else {
+                this.camera.centerOn(wp.x(), wp.z());
+                if (this.camera.blocksPerPixel() > 4.0) {
+                    this.camera.resetZoom();
                 }
             }
-            this.onWaypointsChanged.run();
-        } else if (mx >= tpX) {
-            teleportTo(wp.x(), wp.z());
         } else {
-            this.camera.centerOn(wp.x(), wp.z());
-            if (this.camera.blocksPerPixel() > 4.0) {
-                this.camera.resetZoom();
+            DeathPoint dp = dimDeaths.get(idx - dimWaypoints.size());
+            int dTpX = delX - 24;
+            if (mx >= delX) {
+                this.onDeleteDeath.accept(dp);
+            } else if (mx >= dTpX) {
+                teleportTo(dp.x(), dp.z());
+            } else {
+                this.camera.centerOn(dp.x(), dp.z());
+                if (this.camera.blocksPerPixel() > 4.0) {
+                    this.camera.resetZoom();
+                }
             }
         }
         return true;

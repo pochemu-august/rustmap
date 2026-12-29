@@ -40,7 +40,6 @@ import org.slf4j.LoggerFactory;
 public final class WorldMapDiskStorage {
     private static final Logger LOGGER = LoggerFactory.getLogger(RustMapClient.MOD_ID);
     private static final int REGION_MAGIC = 0x524D5231; // "RMR1"
-    private static final int MAX_CHUNKS_PER_LOAD_TICK = 12;
 
     /** Restored per-world metadata loaded on world join. */
     public record WorldSessionData(List<DeathPoint> deaths, List<Waypoint> waypoints) {
@@ -123,13 +122,14 @@ public final class WorldMapDiskStorage {
         submitFlush(dir);
     }
 
-    /** Drains up to {@value MAX_CHUNKS_PER_LOAD_TICK} restored chunk payloads per client tick. */
-    public List<byte[]> drainLoadedChunks() {
-        if (this.loadedChunkQueue.isEmpty()) {
+    /** Drains up to {@code maxCount} restored chunk payloads per client tick. */
+    public List<byte[]> drainLoadedChunks(int maxCount) {
+        if (this.loadedChunkQueue.isEmpty() || maxCount <= 0) {
             return List.of();
         }
-        List<byte[]> batch = new ArrayList<>(MAX_CHUNKS_PER_LOAD_TICK);
-        while (batch.size() < MAX_CHUNKS_PER_LOAD_TICK) {
+        int limit = Math.min(maxCount, 64);
+        List<byte[]> batch = new ArrayList<>(limit);
+        while (batch.size() < limit) {
             byte[] next = this.loadedChunkQueue.poll();
             if (next == null) {
                 break;

@@ -8,10 +8,11 @@ import io.github.pochemuaugust.rustmap.bridge.StructurePin;
 import io.github.pochemuaugust.rustmap.client.render.Map2dCamera;
 import io.github.pochemuaugust.rustmap.client.render.Map2dRenderer;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
@@ -50,6 +51,7 @@ public final class RustMapClient implements ClientModInitializer {
     private final Map2dCamera mapCamera = new Map2dCamera();
     private final Map2dRenderer map2dRenderer = new Map2dRenderer();
     private final List<DeathPoint> deathPoints = new ArrayList<>();
+    private final Set<String> dismissedDeathKeys = new HashSet<>();
     private final List<Waypoint> waypoints = new ArrayList<>();
 
     private KeyMapping openMapKey;
@@ -117,8 +119,9 @@ public final class RustMapClient implements ClientModInitializer {
             syncWorldSessionIfNeeded(client);
             trackPlayerDeaths(player, level);
 
-            // Feed restored chunks from disk gradually (zero join stutter).
-            List<byte[]> restored = this.diskStorage.drainLoadedChunks();
+            boolean mapOpen = client.gui.screen() instanceof WorldMapScreen;
+            // Feed restored chunks from disk faster when map is open.
+            List<byte[]> restored = this.diskStorage.drainLoadedChunks(mapOpen ? 48 : 16);
             for (byte[] chunkBatch : restored) {
                 try {
                     this.bridge.ingestChunks(chunkBatch);
@@ -136,7 +139,8 @@ public final class RustMapClient implements ClientModInitializer {
                         this.bridge,
                         this.diskStorage,
                         playerChunkX,
-                        playerChunkZ
+                        playerChunkZ,
+                        mapOpen ? 16 : LoadedChunkExtractor.MAX_CHUNKS_PER_TICK
                 );
             } catch (NativeBridgeException e) {
                 LOGGER.warn("Background chunk extraction tick failed", e);
@@ -166,8 +170,16 @@ public final class RustMapClient implements ClientModInitializer {
         if (lastDeath.isPresent()) {
             GlobalPos gp = lastDeath.get();
             BlockPos pos = gp.pos();
-            recordDeath(gp.dimension().identifier().toString(), pos.getX(), pos.getY(), pos.getZ());
+            String dim = gp.dimension().identifier().toString();
+            String key = deathKey(dim, pos.getX(), pos.getZ());
+            if (!this.dismissedDeathKeys.contains(key)) {
+                recordDeath(dim, pos.getX(), pos.getY(), pos.getZ());
+            }
         }
+    }
+
+    static String deathKey(String dimKey, int x, int z) {
+        return dimKey + ":" + (x >> 2) + ":" + (z >> 2);
     }
 
     private void recordDeath(String dimKey, int x, int y, int z) {
@@ -266,7 +278,7 @@ public final class RustMapClient implements ClientModInitializer {
                 this.showDeaths,
                 this.showDetails,
                 this.activeSeed,
-                Collections.unmodifiableList(this.deathPoints),
+                this.deathPoints,
                 this.waypoints,
                 v -> this.showRealChunks = v,
                 v -> this.showChunkGrid = v,
@@ -275,7 +287,12 @@ public final class RustMapClient implements ClientModInitializer {
                 v -> this.showSpawn = v,
                 v -> this.showDeaths = v,
                 v -> this.showDetails = v,
-                () -> this.diskStorage.saveWaypoints(this.waypoints)
+                () -> this.diskStorage.saveWaypoints(this.waypoints),
+                deleted -> {
+                    this.dismissedDeathKeys.add(deathKey(deleted.dimensionKey(), deleted.x(), deleted.z()));
+                    this.deathPoints.remove(deleted);
+                    this.diskStorage.saveDeaths(this.deathPoints);
+                }
         ));
     }
 
@@ -283,6 +300,7 @@ public final class RustMapClient implements ClientModInitializer {
         this.diskStorage.flushAndCloseWorld();
         this.chunkExtractor.reset();
         this.deathPoints.clear();
+        this.dismissedDeathKeys.clear();
         this.waypoints.clear();
         this.wasPlayerAlive = true;
         this.seedSyncedForCurrentWorld = false;

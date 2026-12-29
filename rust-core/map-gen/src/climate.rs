@@ -197,8 +197,25 @@ impl WorldBiomeGenerator {
         self.sample_quart(dimension, block_x >> 2, block_z >> 2)
     }
 
+    /// Exact vanilla `OverworldBiomeBuilder.addUndergroundBiomes` predicate for `deep_dark`
+    /// (`y = -51`, `depth = 1.1`, `erosion <= -0.375` under continental land).
+    #[inline]
+    pub fn is_deep_dark_at(&self, block_x: i32, block_z: i32) -> bool {
+        let qx = block_x >> 2;
+        let qz = block_z >> 2;
+        let bx = f64::from(qx << 2);
+        let bz = f64::from(qz << 2);
+        let sx = f64::from(self.ow_offset.get(bx * 0.25, 0.0, bz * 0.25) * 4.0);
+        let sz = f64::from(self.ow_offset.get(bz * 0.25, bx * 0.25, 0.0) * 4.0);
+        let nx = bx * 0.25 + sx;
+        let nz = bz * 0.25 + sz;
+        let eros = self.ow_eros.get(nx, 0.0, nz);
+        let cont = self.ow_cont.get(nx, 0.0, nz);
+        eros <= -0.375 && cont > -0.19
+    }
+
     /// Samples an Overworld biome at **block** coordinates `(block_x, block_z)` and an explicit
-    /// climate `depth` (e.g. `depth = 1.1` for `y = -51` where `deep_dark` / Ancient Cities spawn).
+    /// climate `depth`.
     #[inline]
     pub fn sample_overworld_block_at_depth(
         &self,
