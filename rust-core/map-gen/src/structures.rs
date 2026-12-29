@@ -15,12 +15,12 @@ use crate::rng::{LegacyRandom, McRandom};
 /// Maximum number of region evaluations retained in [`StructureCache`].
 const MAX_CACHED_REGIONS: usize = 65_536;
 
-/// Per-region cache `(dimension_id, kind_or_complex, rx, rz) -> Option<StructurePin>` so panning
-/// and zooming over previously visited map regions runs in nanoseconds with zero redundant 6D
-/// biome sampling.
+/// Per-region cache `(dimension_id, kind_or_complex, rx, rz) -> Option<StructurePin>` plus
+/// cached 128-stronghold ring positions so panning/zooming runs in nanoseconds.
 #[derive(Debug, Default)]
 pub struct StructureCache {
     regions: HashMap<(u8, u8, i32, i32), Option<StructurePin>>,
+    strongholds: Option<Vec<StructurePin>>,
 }
 
 impl StructureCache {
@@ -28,12 +28,14 @@ impl StructureCache {
     pub fn new() -> Self {
         Self {
             regions: HashMap::with_capacity(2048),
+            strongholds: None,
         }
     }
 
     /// Clears all cached region lookups (must be called when the world seed changes).
     pub fn clear(&mut self) {
         self.regions.clear();
+        self.strongholds = None;
     }
 
     /// Number of cached region entries.
@@ -79,6 +81,16 @@ pub enum StructureKind {
     BastionRemnant = 9,
     /// End city.
     EndCity = 10,
+    /// Overworld stronghold (128 concentric rings).
+    Stronghold = 11,
+    /// Overworld trial chambers.
+    TrialChambers = 12,
+    /// Ocean / beach shipwreck.
+    Shipwreck = 13,
+    /// Ruined portal (Overworld & Nether).
+    RuinedPortal = 14,
+    /// Snowy igloo.
+    Igloo = 15,
 }
 
 impl StructureKind {
@@ -89,8 +101,8 @@ impl StructureKind {
     }
 }
 
-/// Bitmask enabling all 11 supported structure kinds.
-pub const ALL_STRUCTURES_MASK: u32 = (1u32 << 11) - 1;
+/// Bitmask enabling all 16 supported structure kinds.
+pub const ALL_STRUCTURES_MASK: u32 = (1u32 << 16) - 1;
 
 /// Located structure candidate in world block coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +181,43 @@ const OVERWORLD_SPECS: &[PlacementSpec] = &[
         salt: 20_083_232,
         triangular: false,
     },
+    PlacementSpec {
+        kind: StructureKind::TrialChambers,
+        spacing: 34,
+        separation: 12,
+        salt: 94_251_327,
+        triangular: false,
+    },
+    PlacementSpec {
+        kind: StructureKind::Shipwreck,
+        spacing: 24,
+        separation: 4,
+        salt: 165_745_295,
+        triangular: false,
+    },
+    PlacementSpec {
+        kind: StructureKind::RuinedPortal,
+        spacing: 40,
+        separation: 15,
+        salt: 34_222_645,
+        triangular: false,
+    },
+    PlacementSpec {
+        kind: StructureKind::Igloo,
+        spacing: 32,
+        separation: 8,
+        salt: 14_357_618,
+        triangular: false,
+    },
 ];
+
+const NETHER_RUINED_PORTAL_SPEC: PlacementSpec = PlacementSpec {
+    kind: StructureKind::RuinedPortal,
+    spacing: 40,
+    separation: 15,
+    salt: 34_222_645,
+    triangular: false,
+};
 
 const NETHER_COMPLEX_SPEC: PlacementSpec = PlacementSpec {
     kind: StructureKind::NetherFortress,
@@ -217,8 +265,8 @@ pub fn find_structures_in_bounds(
     )
 }
 
-/// Cached, `rayon`-parallelized version of [`find_structures_in_bounds`].
-#[allow(clippy::too_many_arguments)]
+/// Cached version of [`find_structures_in_bounds`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn find_structures_cached(
     cache: &mut StructureCache,
     biome_gen: &WorldBiomeGenerator,
@@ -247,6 +295,18 @@ pub fn find_structures_cached(
 
     match dimension {
         Dimension::Overworld => {
+            if (enabled_mask & StructureKind::Stronghold.bit()) != 0 {
+                collect_strongholds_in_bounds(
+                    cache,
+                    biome_gen,
+                    min_block_x,
+                    max_block_x,
+                    min_block_z,
+                    max_block_z,
+                    max_results.saturating_sub(out.len()),
+                    &mut out,
+                );
+            }
             let active_specs: Vec<PlacementSpec> = OVERWORLD_SPECS
                 .iter()
                 .copied()
@@ -255,7 +315,7 @@ pub fn find_structures_cached(
             if active_specs.is_empty() {
                 return out;
             }
-            let per_kind_cap = (max_results / active_specs.len()).max(32);
+            let per_kind_cap = (max_results / active_specs.len()).max(24);
             for spec in active_specs {
                 let remaining = max_results.saturating_sub(out.len());
                 if remaining == 0 {
@@ -279,6 +339,12 @@ pub fn find_structures_cached(
         Dimension::Nether => {
             let want_fortress = (enabled_mask & StructureKind::NetherFortress.bit()) != 0;
             let want_bastion = (enabled_mask & StructureKind::BastionRemnant.bit()) != 0;
+            let want_portal = (enabled_mask & StructureKind::RuinedPortal.bit()) != 0;
+            let complex_cap = if want_portal {
+                (max_results * 2) / 3
+            } else {
+                max_results
+            };
             if want_fortress || want_bastion {
                 scan_nether_center_out(
                     cache,
@@ -290,9 +356,27 @@ pub fn find_structures_cached(
                     max_cz,
                     want_fortress,
                     want_bastion,
-                    max_results,
+                    complex_cap.max(16),
                     &mut out,
                 );
+            }
+            if want_portal {
+                let remaining = max_results.saturating_sub(out.len());
+                if remaining > 0 {
+                    scan_spec_center_out(
+                        cache,
+                        biome_gen,
+                        dimension,
+                        seed,
+                        NETHER_RUINED_PORTAL_SPEC,
+                        min_cx,
+                        max_cx,
+                        min_cz,
+                        max_cz,
+                        remaining,
+                        &mut out,
+                    );
+                }
             }
         }
         Dimension::End => {
@@ -759,7 +843,191 @@ fn biome_allows_structure(kind: StructureKind, bname: &str) -> bool {
         StructureKind::WoodlandMansion => matches!(bname, "dark_forest" | "pale_garden"),
         StructureKind::AncientCity => bname == "deep_dark",
         StructureKind::EndCity => matches!(bname, "end_highlands" | "end_midlands"),
-        StructureKind::NetherFortress | StructureKind::BastionRemnant => true,
+        StructureKind::Shipwreck => matches!(
+            bname,
+            "ocean"
+                | "deep_ocean"
+                | "cold_ocean"
+                | "deep_cold_ocean"
+                | "lukewarm_ocean"
+                | "deep_lukewarm_ocean"
+                | "warm_ocean"
+                | "frozen_ocean"
+                | "deep_frozen_ocean"
+                | "beach"
+                | "snowy_beach"
+        ),
+        StructureKind::Igloo => matches!(bname, "snowy_plains" | "snowy_taiga" | "snowy_slopes"),
+        StructureKind::Stronghold
+        | StructureKind::TrialChambers
+        | StructureKind::RuinedPortal
+        | StructureKind::NetherFortress
+        | StructureKind::BastionRemnant => true,
+    }
+}
+
+/// Exact vanilla slime-chunk predicate (`WorldgenRandom.seedSlimeChunk(cx, cz, seed, 987234911L)`).
+#[inline]
+pub fn is_slime_chunk(seed: i64, chunk_x: i32, chunk_z: i32) -> bool {
+    let cx = i64::from(chunk_x);
+    let cz = i64::from(chunk_z);
+    let mixed = seed
+        .wrapping_add(cx.wrapping_mul(cx).wrapping_mul(4_987_142))
+        .wrapping_add(cx.wrapping_mul(5_947_611))
+        .wrapping_add(cz.wrapping_mul(cz).wrapping_mul(4_392_871))
+        .wrapping_add(cz.wrapping_mul(389_711))
+        ^ 0x3AD8_025F; // 987_234_911L
+    let mut rng = LegacyRandom::new(mixed);
+    rng.next_int_bound(10) == 0
+}
+
+/// Spirals outward from `(center_x, center_z)` to locate the nearest block matching `target_biome`
+/// (e.g. `"cherry_grove"`, `"mushroom_fields"`, `"deep_dark"`) within `max_radius_blocks`.
+pub fn find_nearest_biome(
+    biome_gen: &WorldBiomeGenerator,
+    dimension: Dimension,
+    center_x: i32,
+    center_z: i32,
+    target_biome: &str,
+    max_radius_blocks: i32,
+) -> Option<(i32, i32)> {
+    let radius = max_radius_blocks.clamp(64, 48_000);
+    let is_deep_dark = dimension == Dimension::Overworld && target_biome == "deep_dark";
+
+    let matches_at = |bx: i32, bz: i32| -> bool {
+        let sample = if is_deep_dark {
+            biome_gen.sample_overworld_block_at_depth(bx, bz, 1.1)
+        } else {
+            biome_gen.sample_block(dimension, bx, bz)
+        };
+        biome_name(sample.biome_id) == target_biome
+    };
+
+    if matches_at(center_x, center_z) {
+        return Some((center_x, center_z));
+    }
+
+    // Fine spiral (step 32) up to 4096 blocks, then coarse spiral (step 64) up to max_radius.
+    for (start_r, end_r, step) in [(32, radius.min(4_096), 32), (4_160, radius, 64)] {
+        if start_r > end_r {
+            continue;
+        }
+        let mut r = start_r;
+        while r <= end_r {
+            let mut offset = -r;
+            while offset <= r {
+                for (bx, bz) in [
+                    (center_x.saturating_add(offset), center_z.saturating_sub(r)),
+                    (center_x.saturating_add(offset), center_z.saturating_add(r)),
+                    (center_x.saturating_sub(r), center_z.saturating_add(offset)),
+                    (center_x.saturating_add(r), center_z.saturating_add(offset)),
+                ] {
+                    if (-30_000_000..=30_000_000).contains(&bx)
+                        && (-30_000_000..=30_000_000).contains(&bz)
+                        && matches_at(bx, bz)
+                    {
+                        return Some((bx, bz));
+                    }
+                }
+                offset += step;
+            }
+            r += step;
+        }
+    }
+    None
+}
+
+/// Computes all 128 vanilla concentric-ring strongholds (`distance=32, spread=3, count=128`) once
+/// per seed and caches them in [`StructureCache`].
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+fn collect_strongholds_in_bounds(
+    cache: &mut StructureCache,
+    biome_gen: &WorldBiomeGenerator,
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+    limit: usize,
+    out: &mut Vec<StructurePin>,
+) {
+    let strongholds = cache.strongholds.get_or_insert_with(|| {
+        const COUNT: usize = 128;
+        const DISTANCE: f64 = 32.0;
+        let mut list = Vec::with_capacity(COUNT);
+        let mut rng = LegacyRandom::new(biome_gen.seed());
+        let mut angle = rng.next_double() * std::f64::consts::TAU;
+        let mut ring_idx = 0usize;
+        let mut ring_count = 0usize;
+        let mut spread = 3usize;
+
+        for i in 0..COUNT {
+            let dist_chunks = (4.0 * DISTANCE + DISTANCE * (ring_idx as f64) * 6.0)
+                + (rng.next_double() - 0.5) * (DISTANCE * 2.5);
+            let cx = (angle.cos() * dist_chunks).round() as i32;
+            let cz = (angle.sin() * dist_chunks).round() as i32;
+            let mut bx = cx * 16 + 8;
+            let mut bz = cz * 16 + 8;
+
+            // Snap to nearest land biome within 112 blocks (mirrors findBiomeHorizontal).
+            if is_water_biome(
+                biome_gen
+                    .sample_block(Dimension::Overworld, bx, bz)
+                    .biome_id,
+            ) {
+                'snap: for r in (16..=112).step_by(16) {
+                    for (dx, dz) in [(r, 0), (-r, 0), (0, r), (0, -r), (r, r), (-r, -r)] {
+                        let sx = bx + dx;
+                        let sz = bz + dz;
+                        if !is_water_biome(
+                            biome_gen
+                                .sample_block(Dimension::Overworld, sx, sz)
+                                .biome_id,
+                        ) {
+                            bx = (sx >> 4) * 16 + 8;
+                            bz = (sz >> 4) * 16 + 8;
+                            break 'snap;
+                        }
+                    }
+                }
+            }
+
+            list.push(StructurePin {
+                block_x: bx,
+                block_z: bz,
+                kind: StructureKind::Stronghold,
+            });
+
+            angle += std::f64::consts::TAU / (spread as f64);
+            ring_count += 1;
+            if ring_count == spread {
+                ring_idx += 1;
+                ring_count = 0;
+                spread += 2 * spread / (ring_idx + 1);
+                let remaining = COUNT.saturating_sub(i + 1);
+                spread = spread.min(remaining).max(1);
+                angle += rng.next_double() * std::f64::consts::TAU;
+            }
+        }
+        list
+    });
+
+    let mut added = 0usize;
+    for &pin in strongholds.iter() {
+        if pin.block_x >= min_x
+            && pin.block_x <= max_x
+            && pin.block_z >= min_z
+            && pin.block_z <= max_z
+        {
+            out.push(pin);
+            added += 1;
+            if added >= limit {
+                break;
+            }
+        }
     }
 }
 

@@ -59,9 +59,10 @@ class FfmNativeBridgeTest {
                     0, -4096, 4096, -4096, 4096, StructurePin.ALL_MASK, 512);
             assertFalse(structs.isEmpty());
             assertTrue(structs.stream().anyMatch(p -> p.kind() == StructurePin.VILLAGE));
-            assertTrue(structs.stream().anyMatch(p -> p.kind() != StructurePin.VILLAGE));
+            assertTrue(structs.stream().anyMatch(p -> p.kind() == StructurePin.STRONGHOLD));
             assertTrue(bridge.findNearestStructure(
                     0, 0, 0, StructurePin.bit(StructurePin.VILLAGE), 16_000).isPresent());
+            assertTrue(bridge.findNearestBiome(0, 0, 0, "plains", 16_000).isPresent());
 
             // Ingest a bright red real chunk at (0, 0).
             VoxelMaterial brightRed = VoxelMaterial.solid(VoxelMaterial.packRgba(255, 0, 0, 255), 0);
@@ -71,16 +72,25 @@ class FfmNativeBridgeTest {
 
             // Render with real chunks ON -> center pixel (8, 8) must be bright red with alpha 255.
             ByteBuffer rgba = ByteBuffer.allocateDirect(64 * 64 * 4);
-            bridge.render2dMap(0, 8.0, 8.0, 1.0f, 64, 64, true, rgba);
+            bridge.render2dMap(0, 8.0, 8.0, 1.0f, 64, 64, NativeBridge.OVERLAY_REAL_CHUNKS, rgba);
             int centerOff = (32 * 64 + 32) * 4;
             assertTrue(Byte.toUnsignedInt(rgba.get(centerOff)) > 200);
             assertEquals(0, Byte.toUnsignedInt(rgba.get(centerOff + 1)));
             assertEquals(0, Byte.toUnsignedInt(rgba.get(centerOff + 2)));
             assertEquals(255, Byte.toUnsignedInt(rgba.get(centerOff + 3)));
 
-            // Render with real chunks OFF -> center pixel shows underlying biome tile, not pure red.
+            // Render with chunk grid + slime chunks enabled -> still opaque alpha 255.
             rgba.clear();
-            bridge.render2dMap(0, 8.0, 8.0, 1.0f, 64, 64, false, rgba);
+            bridge.render2dMap(
+                    0,
+                    8.0,
+                    8.0,
+                    1.0f,
+                    64,
+                    64,
+                    NativeBridge.OVERLAY_CHUNK_GRID | NativeBridge.OVERLAY_SLIME_CHUNKS,
+                    rgba
+            );
             assertEquals(255, Byte.toUnsignedInt(rgba.get(centerOff + 3)));
             assertFalse(
                     Byte.toUnsignedInt(rgba.get(centerOff)) > 240
@@ -90,7 +100,7 @@ class FfmNativeBridgeTest {
 
             // Render near the world border (±29,999,000) without OOM or crash.
             rgba.clear();
-            bridge.render2dMap(0, 29_999_000.0, -29_999_000.0, 32.0f, 64, 64, false, rgba);
+            bridge.render2dMap(0, 29_999_000.0, -29_999_000.0, 32.0f, 64, 64, 0, rgba);
             assertEquals(255, Byte.toUnsignedInt(rgba.get(centerOff + 3)));
 
             // Wait briefly for async tile worker to deliver background tiles.

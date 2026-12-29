@@ -52,7 +52,7 @@ public final class Map2dRenderer implements AutoCloseable {
     private double lastCenterX = Double.NaN;
     private double lastCenterZ = Double.NaN;
     private float lastTexBpp = Float.NaN;
-    private boolean lastShowReal;
+    private int lastOverlayFlags = Integer.MIN_VALUE;
     private double lastPlayerX = Double.NaN;
     private double lastPlayerZ = Double.NaN;
     private float lastPlayerYaw = Float.NaN;
@@ -68,7 +68,7 @@ public final class Map2dRenderer implements AutoCloseable {
             NativeBridge bridge,
             Map2dCamera camera,
             int dimensionId,
-            boolean showRealChunks,
+            int overlayFlags,
             double playerX,
             double playerZ,
             float playerYawDeg,
@@ -103,7 +103,7 @@ public final class Map2dRenderer implements AutoCloseable {
                 || Double.compare(camera.centerX(), this.lastCenterX) != 0
                 || Double.compare(camera.centerZ(), this.lastCenterZ) != 0
                 || Float.compare(texBpp, this.lastTexBpp) != 0
-                || showRealChunks != this.lastShowReal
+                || overlayFlags != this.lastOverlayFlags
                 || Math.abs(playerX - this.lastPlayerX) > 0.05
                 || Math.abs(playerZ - this.lastPlayerZ) > 0.05
                 || Math.abs(playerYawDeg - this.lastPlayerYaw) > 0.25f
@@ -120,7 +120,7 @@ public final class Map2dRenderer implements AutoCloseable {
                     texBpp,
                     this.texWidth,
                     this.texHeight,
-                    showRealChunks,
+                    overlayFlags,
                     pixelBytes
             );
 
@@ -138,7 +138,7 @@ public final class Map2dRenderer implements AutoCloseable {
             this.lastCenterX = camera.centerX();
             this.lastCenterZ = camera.centerZ();
             this.lastTexBpp = texBpp;
-            this.lastShowReal = showRealChunks;
+            this.lastOverlayFlags = overlayFlags;
             this.lastPlayerX = playerX;
             this.lastPlayerZ = playerZ;
             this.lastPlayerYaw = playerYawDeg;

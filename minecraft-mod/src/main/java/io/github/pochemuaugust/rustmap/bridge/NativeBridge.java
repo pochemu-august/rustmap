@@ -9,7 +9,14 @@ import java.util.Optional;
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 8;
+    int EXPECTED_ABI_VERSION = 9;
+
+    /** Overlay flag bit 0: render explored real chunks on top of the biome seed map. */
+    int OVERLAY_REAL_CHUNKS = 1 << 0;
+    /** Overlay flag bit 1: render Xaero-style 16x16 chunk grid and 512x512 region borders. */
+    int OVERLAY_CHUNK_GRID = 1 << 1;
+    /** Overlay flag bit 2: highlight Overworld slime chunks. */
+    int OVERLAY_SLIME_CHUNKS = 1 << 2;
 
     /** Returned by {@link #dimensionFromKey(String)} for an unrecognised registry key. */
     int DIMENSION_UNKNOWN = -1;
@@ -70,9 +77,22 @@ public interface NativeBridge extends AutoCloseable {
     );
 
     /**
+     * Finds the nearest block matching {@code biomeName} (e.g. {@code "cherry_grove"}) within
+     * {@code maxRadiusBlocks} of {@code (centerX, centerZ)}, returning {@code [blockX, blockZ]}.
+     */
+    Optional<int[]> findNearestBiome(
+            int dimensionId,
+            int centerX,
+            int centerZ,
+            String biomeName,
+            int maxRadiusBlocks
+    );
+
+    /**
      * Renders the infinite tiled 2D map ({@code ±30,000,000}) directly into {@code outRgba}
      * (must be a direct {@link ByteBuffer} of at least {@code width * height * 4} bytes) in
-     * parallel via {@code rayon}, optionally overlaying explored real chunks.
+     * parallel via {@code rayon}, applying {@code overlayFlags} ({@link #OVERLAY_REAL_CHUNKS},
+     * {@link #OVERLAY_CHUNK_GRID}, {@link #OVERLAY_SLIME_CHUNKS}).
      */
     void render2dMap(
             int dimensionId,
@@ -81,7 +101,7 @@ public interface NativeBridge extends AutoCloseable {
             float blocksPerPixel,
             int width,
             int height,
-            boolean showRealChunks,
+            int overlayFlags,
             ByteBuffer outRgba
     );
 

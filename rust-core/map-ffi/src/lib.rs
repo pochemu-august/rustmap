@@ -20,13 +20,20 @@ use std::sync::{Arc, Mutex};
 use map_core::{ChunkPos, Dimension, PlayerState, PlayerSummary, WorldCache, decode_chunk_batch};
 use map_gen::{
     DEFAULT_MAX_CACHED_TILES, StructureCache, TILE_SIZE, TileCache, TileKey, WorldBiomeGenerator,
-    biome_name, find_nearest_structure, find_structures_cached, sample_tiles_with_fallback,
-    select_zoom_level,
+    biome_name, find_nearest_biome, find_nearest_structure, find_structures_cached, is_slime_chunk,
+    sample_tiles_with_fallback, select_zoom_level,
 };
 use rayon::prelude::*;
 
 /// Current C-ABI contract version.
-pub const RM_ABI_VERSION: u32 = 8;
+pub const RM_ABI_VERSION: u32 = 9;
+
+/// Overlay flag bit 0: render explored real chunks on top of the biome seed map.
+pub const RM_OVERLAY_REAL_CHUNKS: u32 = 1 << 0;
+/// Overlay flag bit 1: render Xaero-style 16x16 chunk grid and 512x512 region borders.
+pub const RM_OVERLAY_CHUNK_GRID: u32 = 1 << 1;
+/// Overlay flag bit 2: highlight vanilla Overworld slime chunks.
+pub const RM_OVERLAY_SLIME_CHUNKS: u32 = 1 << 2;
 
 /// Default maximum explored real chunks retained in native RAM.
 pub const DEFAULT_WORLD_CACHE_CHUNKS: usize = 32_768;
@@ -502,11 +509,89 @@ pub unsafe extern "C" fn rm_find_nearest_structure(
     status as i32
 }
 
+/// Searches outward from `(center_x, center_z)` for the nearest block matching `biome_name`
+/// (UTF-8, e.g. `"cherry_grove"` or `"deep_dark"`) within `max_radius` blocks.
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context not mutated concurrently.
+/// `biome_name_ptr` must be valid for reading `biome_name_len` bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rm_find_nearest_biome(
+    ctx: *const RmContext,
+    dimension: i32,
+    center_x: i32,
+    center_z: i32,
+    biome_name_ptr: *const u8,
+    biome_name_len: usize,
+    max_radius: i32,
+    out_x: *mut i32,
+    out_z: *mut i32,
+    out_found: *mut u8,
+) -> i32 {
+    let status = guard(RmStatus::Panic, || {
+        // SAFETY: shared context pointer per contract.
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return RmStatus::NullPointer;
+        };
+        if biome_name_ptr.is_null()
+            || biome_name_len == 0
+            || isize::try_from(biome_name_len).is_err()
+        {
+            return RmStatus::InvalidArgument;
+        }
+        let Some(dimension) = Dimension::from_id(dimension) else {
+            return RmStatus::UnknownDimension;
+        };
+        // SAFETY: valid UTF-8 slice from caller.
+        let bytes = unsafe { slice::from_raw_parts(biome_name_ptr, biome_name_len) };
+        let Ok(target_name) = std::str::from_utf8(bytes) else {
+            return RmStatus::InvalidArgument;
+        };
+        let Some(biome_gen) = ctx.biome_gen.as_ref() else {
+            if !out_found.is_null() {
+                // SAFETY: non-null writable pointer.
+                unsafe { out_found.write_unaligned(0) };
+            }
+            return RmStatus::Ok;
+        };
+
+        if let Some((bx, bz)) = find_nearest_biome(
+            biome_gen,
+            dimension,
+            center_x,
+            center_z,
+            target_name,
+            max_radius,
+        ) {
+            if !out_x.is_null() {
+                // SAFETY: non-null writable pointer.
+                unsafe { out_x.write_unaligned(bx) };
+            }
+            if !out_z.is_null() {
+                // SAFETY: non-null writable pointer.
+                unsafe { out_z.write_unaligned(bz) };
+            }
+            if !out_found.is_null() {
+                // SAFETY: non-null writable pointer.
+                unsafe { out_found.write_unaligned(1) };
+            }
+        } else if !out_found.is_null() {
+            // SAFETY: non-null writable pointer.
+            unsafe { out_found.write_unaligned(0) };
+        }
+        RmStatus::Ok
+    });
+    status as i32
+}
+
 /// Non-blocking 2D atlas render across `[-30_000_000, +30_000_000]`.
 ///
 /// Integrates any completed background tiles, queues missing tiles (center-first) on the
 /// background `rayon` worker, and composites the viewport immediately using parent-tile fallback
-/// plus optional explored real chunks (`alpha = 255` guaranteed).
+/// plus optional explored real chunks, Xaero-style chunk grid, and Overworld slime-chunk overlay
+/// (`alpha = 255` guaranteed).
 ///
 /// # Safety
 ///
@@ -531,7 +616,7 @@ pub unsafe extern "C" fn rm_render_2d_map(
     blocks_per_pixel: f32,
     width: u32,
     height: u32,
-    show_real_chunks: u8,
+    overlay_flags: u32,
     out_rgba: *mut u8,
     out_len: usize,
 ) -> i32 {
@@ -620,7 +705,17 @@ pub unsafe extern "C" fn rm_render_2d_map(
         let out_slice = unsafe { slice::from_raw_parts_mut(out_rgba, expected_bytes) };
         let tiles_map = ctx.tile_cache.tiles_map();
         let world_cache = &ctx.world_cache;
-        let overlay_real = show_real_chunks != 0 && world_cache.stats().cached_chunks > 0;
+        let overlay_real =
+            (overlay_flags & RM_OVERLAY_REAL_CHUNKS) != 0 && world_cache.stats().cached_chunks > 0;
+        let overlay_grid = (overlay_flags & RM_OVERLAY_CHUNK_GRID) != 0 && blocks_per_pixel <= 3.0;
+        let slime_seed = if (overlay_flags & RM_OVERLAY_SLIME_CHUNKS) != 0
+            && dimension == Dimension::Overworld
+            && blocks_per_pixel <= 4.0
+        {
+            ctx.biome_gen.as_deref().map(WorldBiomeGenerator::seed)
+        } else {
+            None
+        };
         let shade_step = (blocks_per_pixel.round() as i32).max(1);
 
         out_slice
@@ -629,6 +724,11 @@ pub unsafe extern "C" fn rm_render_2d_map(
             .for_each(|(py, row)| {
                 let wz_f = center_z + (py as f64 - half_h) * bpp;
                 let wz_i64 = wz_f.floor() as i64;
+                let prev_wz_i64 = if py > 0 {
+                    (center_z + ((py - 1) as f64 - half_h) * bpp).floor() as i64
+                } else {
+                    wz_i64
+                };
                 let out_of_z = !(-30_000_000..=30_000_000).contains(&wz_i64);
                 let wz = wz_i64.clamp(-30_000_000, 30_000_000) as i32;
                 let cz = wz >> 4;
@@ -636,6 +736,10 @@ pub unsafe extern "C" fn rm_render_2d_map(
                 let nw_z = wz.saturating_sub(shade_step);
                 let nw_cz = nw_z >> 4;
                 let nw_lz = (nw_z & 15) as usize;
+                let z_chunk_edge = overlay_grid && py > 0 && (wz_i64 >> 4) != (prev_wz_i64 >> 4);
+                let z_region_edge = overlay_grid && py > 0 && (wz_i64 >> 9) != (prev_wz_i64 >> 9);
+
+                let mut prev_wx_i64 = (center_x - half_w * bpp).floor() as i64;
 
                 for px in 0..w {
                     let wx_f = center_x + (px as f64 - half_w) * bpp;
@@ -644,12 +748,16 @@ pub unsafe extern "C" fn rm_render_2d_map(
 
                     if out_of_z || !(-30_000_000..=30_000_000).contains(&wx_i64) {
                         row[off..off + 4].copy_from_slice(&[10, 14, 24, 255]);
+                        prev_wx_i64 = wx_i64;
                         continue;
                     }
 
+                    let wx = wx_i64 as i32;
+                    let cx = wx >> 4;
+                    let mut rgb = [0u8; 3];
+                    let mut used_real = false;
+
                     if overlay_real {
-                        let wx = wx_i64 as i32;
-                        let cx = wx >> 4;
                         if let Some(surf) =
                             world_cache.peek_surface(dimension, ChunkPos::new(cx, cz))
                         {
@@ -664,19 +772,50 @@ pub unsafe extern "C" fn rm_render_2d_map(
                                 let dh = f32::from(col.top_y - nw_y).clamp(-6.0, 6.0);
                                 let shade = 1.0 + dh * 0.045;
                                 let [r, g, b, _] = col.rgba.to_le_bytes();
-                                row[off] = (f32::from(r) * shade).clamp(0.0, 255.0) as u8;
-                                row[off + 1] = (f32::from(g) * shade).clamp(0.0, 255.0) as u8;
-                                row[off + 2] = (f32::from(b) * shade).clamp(0.0, 255.0) as u8;
-                                row[off + 3] = 255;
-                                continue;
+                                rgb[0] = (f32::from(r) * shade).clamp(0.0, 255.0) as u8;
+                                rgb[1] = (f32::from(g) * shade).clamp(0.0, 255.0) as u8;
+                                rgb[2] = (f32::from(b) * shade).clamp(0.0, 255.0) as u8;
+                                used_real = true;
                             }
                         }
                     }
 
-                    let px_rgba = sample_tiles_with_fallback(
-                        tiles_map, dimension, zoom_level, wx_i64, wz_i64,
-                    );
-                    row[off..off + 4].copy_from_slice(&px_rgba);
+                    if !used_real {
+                        let px_rgba = sample_tiles_with_fallback(
+                            tiles_map, dimension, zoom_level, wx_i64, wz_i64,
+                        );
+                        rgb = [px_rgba[0], px_rgba[1], px_rgba[2]];
+                    }
+
+                    if let Some(seed) = slime_seed {
+                        if is_slime_chunk(seed, cx, cz) {
+                            rgb[0] = ((u16::from(rgb[0]) * 68 + 64 * 32) / 100) as u8;
+                            rgb[1] = ((u16::from(rgb[1]) * 68 + 235 * 32) / 100) as u8;
+                            rgb[2] = ((u16::from(rgb[2]) * 68 + 110 * 32) / 100) as u8;
+                        }
+                    }
+
+                    if overlay_grid {
+                        let x_chunk_edge = px > 0 && (wx_i64 >> 4) != (prev_wx_i64 >> 4);
+                        let x_region_edge = px > 0 && (wx_i64 >> 9) != (prev_wx_i64 >> 9);
+                        if x_region_edge || z_region_edge {
+                            // Subtle bright-gold/slate 512x512 region border (Xaero-style).
+                            rgb[0] = ((u16::from(rgb[0]) * 45 + 210 * 55) / 100) as u8;
+                            rgb[1] = ((u16::from(rgb[1]) * 45 + 175 * 55) / 100) as u8;
+                            rgb[2] = ((u16::from(rgb[2]) * 45 + 95 * 55) / 100) as u8;
+                        } else if x_chunk_edge || z_chunk_edge {
+                            // Crisp 1px semi-transparent dark chunk border.
+                            rgb[0] = ((u16::from(rgb[0]) * 66) / 100) as u8;
+                            rgb[1] = ((u16::from(rgb[1]) * 66) / 100) as u8;
+                            rgb[2] = ((u16::from(rgb[2]) * 66) / 100) as u8;
+                        }
+                    }
+
+                    row[off] = rgb[0];
+                    row[off + 1] = rgb[1];
+                    row[off + 2] = rgb[2];
+                    row[off + 3] = 255;
+                    prev_wx_i64 = wx_i64;
                 }
             });
 
@@ -903,7 +1042,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_struct_layouts_are_pinned() {
-        assert_eq!(rm_abi_version(), 8);
+        assert_eq!(rm_abi_version(), 9);
         assert_eq!(size_of::<RmPlayerInfo>(), 56);
         assert_eq!(align_of::<RmPlayerInfo>(), 4);
         assert_eq!(size_of::<RmCacheStats>(), 48);

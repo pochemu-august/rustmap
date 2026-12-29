@@ -128,6 +128,7 @@ public final class FfmNativeBridge implements NativeBridge {
     private final MethodHandle fnSampleBiomeName;
     private final MethodHandle fnFindStructures;
     private final MethodHandle fnFindNearestStructure;
+    private final MethodHandle fnFindNearestBiome;
     private final MethodHandle fnRender2dMap;
     private final MethodHandle fnContextDescribe;
     private final MethodHandle fnBytesPtr;
@@ -226,6 +227,20 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS
                     ));
+            this.fnFindNearestBiome = downcall(linker, lookup, "rm_find_nearest_biome",
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_LONG,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS
+                    ));
             this.fnRender2dMap = downcall(linker, lookup, "rm_render_2d_map",
                     FunctionDescriptor.of(
                             ValueLayout.JAVA_INT,
@@ -236,7 +251,7 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.JAVA_FLOAT,
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT,
-                            ValueLayout.JAVA_BYTE,
+                            ValueLayout.JAVA_INT,
                             ValueLayout.ADDRESS,
                             ValueLayout.JAVA_LONG
                     ));
@@ -503,6 +518,54 @@ public final class FfmNativeBridge implements NativeBridge {
     }
 
     @Override
+    public Optional<int[]> findNearestBiome(
+            int dimensionId,
+            int centerX,
+            int centerZ,
+            String biomeName,
+            int maxRadiusBlocks
+    ) {
+        Objects.requireNonNull(biomeName, "biomeName");
+        ensureOpen();
+        byte[] utf8 = biomeName.getBytes(StandardCharsets.UTF_8);
+        if (utf8.length == 0) {
+            return Optional.empty();
+        }
+        try (Arena callArena = Arena.ofConfined()) {
+            MemorySegment nameSeg = callArena.allocateFrom(ValueLayout.JAVA_BYTE, utf8);
+            MemorySegment outX = callArena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outZ = callArena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outFound = callArena.allocate(ValueLayout.JAVA_BYTE);
+            int status = (int) this.fnFindNearestBiome.invokeExact(
+                    this.context,
+                    dimensionId,
+                    centerX,
+                    centerZ,
+                    nameSeg,
+                    (long) utf8.length,
+                    maxRadiusBlocks,
+                    outX,
+                    outZ,
+                    outFound
+            );
+            if (status != STATUS_OK) {
+                throw statusException("rm_find_nearest_biome", status);
+            }
+            if (outFound.get(ValueLayout.JAVA_BYTE, 0L) == 0) {
+                return Optional.empty();
+            }
+            return Optional.of(new int[]{
+                    outX.get(ValueLayout.JAVA_INT, 0L),
+                    outZ.get(ValueLayout.JAVA_INT, 0L)
+            });
+        } catch (NativeBridgeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new NativeBridgeException("rm_find_nearest_biome invocation failed", t);
+        }
+    }
+
+    @Override
     public void render2dMap(
             int dimensionId,
             double centerX,
@@ -510,7 +573,7 @@ public final class FfmNativeBridge implements NativeBridge {
             float blocksPerPixel,
             int width,
             int height,
-            boolean showRealChunks,
+            int overlayFlags,
             ByteBuffer outRgba
     ) {
         Objects.requireNonNull(outRgba, "outRgba");
@@ -529,7 +592,7 @@ public final class FfmNativeBridge implements NativeBridge {
                     blocksPerPixel,
                     width,
                     height,
-                    (byte) (showRealChunks ? 1 : 0),
+                    overlayFlags,
                     target,
                     target.byteSize()
             );

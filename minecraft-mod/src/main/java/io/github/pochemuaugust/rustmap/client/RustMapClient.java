@@ -50,12 +50,15 @@ public final class RustMapClient implements ClientModInitializer {
     private final Map2dCamera mapCamera = new Map2dCamera();
     private final Map2dRenderer map2dRenderer = new Map2dRenderer();
     private final List<DeathPoint> deathPoints = new ArrayList<>();
+    private final List<Waypoint> waypoints = new ArrayList<>();
 
     private KeyMapping openMapKey;
     private NativeBridge bridge;
     private String disabledReason;
 
     private boolean showRealChunks = true;
+    private boolean showChunkGrid = false;
+    private boolean showSlimeChunks = false;
     private int structureMask = StructurePin.ALL_MASK;
     private boolean showSpawn = true;
     private boolean showDeaths = true;
@@ -202,11 +205,14 @@ public final class RustMapClient implements ClientModInitializer {
             worldId = "default";
         }
 
-        List<DeathPoint> savedDeaths = this.diskStorage.openWorld(client.gameDirectory.toPath(), worldId);
-        for (int i = savedDeaths.size() - 1; i >= 0; i--) {
-            DeathPoint dp = savedDeaths.get(i);
+        WorldMapDiskStorage.WorldSessionData session =
+                this.diskStorage.openWorld(client.gameDirectory.toPath(), worldId);
+        for (int i = session.deaths().size() - 1; i >= 0; i--) {
+            DeathPoint dp = session.deaths().get(i);
             recordDeathWithoutSave(dp.dimensionKey(), dp.x(), dp.y(), dp.z());
         }
+        this.waypoints.clear();
+        this.waypoints.addAll(session.waypoints());
     }
 
     private void recordDeathWithoutSave(String dimKey, int x, int y, int z) {
@@ -253,17 +259,23 @@ public final class RustMapClient implements ClientModInitializer {
                 this.chunkExtractor,
                 this.openMapKey,
                 this.showRealChunks,
+                this.showChunkGrid,
+                this.showSlimeChunks,
                 this.structureMask,
                 this.showSpawn,
                 this.showDeaths,
                 this.showDetails,
                 this.activeSeed,
                 Collections.unmodifiableList(this.deathPoints),
+                this.waypoints,
                 v -> this.showRealChunks = v,
+                v -> this.showChunkGrid = v,
+                v -> this.showSlimeChunks = v,
                 m -> this.structureMask = m,
                 v -> this.showSpawn = v,
                 v -> this.showDeaths = v,
-                v -> this.showDetails = v
+                v -> this.showDetails = v,
+                () -> this.diskStorage.saveWaypoints(this.waypoints)
         ));
     }
 
@@ -271,6 +283,7 @@ public final class RustMapClient implements ClientModInitializer {
         this.diskStorage.flushAndCloseWorld();
         this.chunkExtractor.reset();
         this.deathPoints.clear();
+        this.waypoints.clear();
         this.wasPlayerAlive = true;
         this.seedSyncedForCurrentWorld = false;
         this.activeSeed = OptionalLong.empty();

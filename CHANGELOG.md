@@ -2,6 +2,16 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [0.5.0] - 2026-12-29
+
+### Added
+- **Custom Waypoints (`Points` tab & RMB menu):** Create, color-code (8 presets), icon-pick (8 Minecraft items), toggle visibility, teleport to, and delete custom waypoints per world & dimension, persisted in `<gameDir>/rustmap/worlds/<worldId>/waypoints.txt`.
+- **Biome Finder (`Biomes` tab):** Search any of the 62 vanilla Overworld, Nether, and End biomes (including 3D `Deep Dark` at `Y -51`) and jump straight to the nearest match via Rust `rm_find_nearest_biome` (C-ABI v9).
+- **5 New Vanilla Structures:** Added **Stronghold** (exact 128 concentric rings), **Trial Chambers**, **Shipwreck**, **Ruined Portal** (Overworld & Nether), and **Igloo** with real Minecraft item icons.
+- **Xaero-style Chunk Grid (`G`):** Crisp 1px 16×16 chunk borders and highlighted 512×512 region borders rendered natively in Rust.
+- **Slime Chunks Overlay:** Exact vanilla Overworld slime-chunk highlight (`WorldgenRandom.seedSlimeChunk`), toggleable from the drawer.
+- **3-Tab Scrollable Side Drawer (`F`):** Unified `Structs | Biomes | Points` tabs with mouse-wheel scrolling.
+
 ## [0.4.4] - 2026-12-29
 
 ### Fixed

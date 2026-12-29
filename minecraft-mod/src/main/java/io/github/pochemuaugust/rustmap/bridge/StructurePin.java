@@ -15,8 +15,13 @@ public record StructurePin(int blockX, int blockZ, int kind) {
     public static final int NETHER_FORTRESS = 8;
     public static final int BASTION_REMNANT = 9;
     public static final int END_CITY = 10;
+    public static final int STRONGHOLD = 11;
+    public static final int TRIAL_CHAMBERS = 12;
+    public static final int SHIPWRECK = 13;
+    public static final int RUINED_PORTAL = 14;
+    public static final int IGLOO = 15;
 
-    public static final int KIND_COUNT = 11;
+    public static final int KIND_COUNT = 16;
     public static final int ALL_MASK = (1 << KIND_COUNT) - 1;
 
     public static int bit(int kind) {
@@ -37,6 +42,11 @@ public record StructurePin(int blockX, int blockZ, int kind) {
             case NETHER_FORTRESS -> "structure.rustmap.nether_fortress";
             case BASTION_REMNANT -> "structure.rustmap.bastion";
             case END_CITY -> "structure.rustmap.end_city";
+            case STRONGHOLD -> "structure.rustmap.stronghold";
+            case TRIAL_CHAMBERS -> "structure.rustmap.trial_chambers";
+            case SHIPWRECK -> "structure.rustmap.shipwreck";
+            case RUINED_PORTAL -> "structure.rustmap.ruined_portal";
+            case IGLOO -> "structure.rustmap.igloo";
             default -> "structure.rustmap.unknown";
         };
     }
@@ -55,6 +65,11 @@ public record StructurePin(int blockX, int blockZ, int kind) {
             case NETHER_FORTRESS -> 0xFFD84646;
             case BASTION_REMNANT -> 0xFFE8B038;
             case END_CITY -> 0xFFE088F0;
+            case STRONGHOLD -> 0xFF46D298;
+            case TRIAL_CHAMBERS -> 0xFFE28442;
+            case SHIPWRECK -> 0xFF68A6E8;
+            case RUINED_PORTAL -> 0xFFB05EE8;
+            case IGLOO -> 0xFFB8E6FF;
             default -> 0xFF94A6C2;
         };
     }
@@ -62,17 +77,22 @@ public record StructurePin(int blockX, int blockZ, int kind) {
     /** Returns structure kinds valid in {@code dimensionId} (0=Overworld, 1=Nether, 2=End). */
     public static int[] kindsForDimension(int dimensionId) {
         return switch (dimensionId) {
-            case 1 -> new int[]{NETHER_FORTRESS, BASTION_REMNANT};
+            case 1 -> new int[]{NETHER_FORTRESS, BASTION_REMNANT, RUINED_PORTAL};
             case 2 -> new int[]{END_CITY};
             default -> new int[]{
                     VILLAGE,
                     PILLAGER_OUTPOST,
+                    STRONGHOLD,
+                    TRIAL_CHAMBERS,
+                    ANCIENT_CITY,
+                    WOODLAND_MANSION,
+                    OCEAN_MONUMENT,
                     DESERT_PYRAMID,
                     JUNGLE_TEMPLE,
                     SWAMP_HUT,
-                    OCEAN_MONUMENT,
-                    WOODLAND_MANSION,
-                    ANCIENT_CITY
+                    IGLOO,
+                    SHIPWRECK,
+                    RUINED_PORTAL
             };
         };
     }

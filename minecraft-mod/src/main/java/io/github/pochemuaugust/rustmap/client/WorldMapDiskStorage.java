@@ -42,6 +42,10 @@ public final class WorldMapDiskStorage {
     private static final int REGION_MAGIC = 0x524D5231; // "RMR1"
     private static final int MAX_CHUNKS_PER_LOAD_TICK = 12;
 
+    /** Restored per-world metadata loaded on world join. */
+    public record WorldSessionData(List<DeathPoint> deaths, List<Waypoint> waypoints) {
+    }
+
     private record RegionKey(String dimFolder, int rx, int rz) {
     }
 
@@ -64,10 +68,10 @@ public final class WorldMapDiskStorage {
     }
 
     /**
-     * Opens storage for a world, loads persisted death points synchronously (tiny file), and
+     * Opens storage for a world, loads persisted death points &amp; waypoints synchronously, and
      * queues asynchronous loading of all saved region files into {@link #drainLoadedChunks}.
      */
-    public List<DeathPoint> openWorld(Path gameDir, String worldId) {
+    public WorldSessionData openWorld(Path gameDir, String worldId) {
         Path dir = gameDir.resolve("rustmap").resolve("worlds").resolve(sanitize(worldId));
         this.currentWorldDir = dir;
         this.sessionGeneration++;
@@ -81,14 +85,15 @@ public final class WorldMapDiskStorage {
             Files.createDirectories(dir);
         } catch (IOException e) {
             LOGGER.warn("Failed to create RustMap world cache directory {}", dir, e);
-            return List.of();
+            return new WorldSessionData(List.of(), List.of());
         }
 
         List<DeathPoint> deaths = loadDeaths(dir);
+        List<Waypoint> waypoints = loadWaypoints(dir);
 
         // Load all region files on the background IO thread.
         this.ioExecutor.submit(() -> loadAllRegionsAsync(dir, gen));
-        return deaths;
+        return new WorldSessionData(deaths, waypoints);
     }
 
     /** Queues a newly extracted single-chunk native batch payload for persistent region storage. */
@@ -142,6 +147,16 @@ public final class WorldMapDiskStorage {
         }
         List<DeathPoint> copy = List.copyOf(deaths);
         this.ioExecutor.submit(() -> writeDeathsFile(dir, copy));
+    }
+
+    /** Persists user waypoints asynchronously. */
+    public void saveWaypoints(List<Waypoint> waypoints) {
+        Path dir = this.currentWorldDir;
+        if (dir == null) {
+            return;
+        }
+        List<Waypoint> copy = List.copyOf(waypoints);
+        this.ioExecutor.submit(() -> writeWaypointsFile(dir, copy));
     }
 
     /** Flushes all dirty regions and closes the current world session. */
@@ -341,6 +356,57 @@ public final class WorldMapDiskStorage {
             Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
         } catch (IOException e) {
             LOGGER.warn("Failed to save death waypoints to {}", file, e);
+        }
+    }
+
+    private static List<Waypoint> loadWaypoints(Path worldDir) {
+        Path file = worldDir.resolve("waypoints.txt");
+        if (!Files.exists(file)) {
+            return List.of();
+        }
+        List<Waypoint> list = new ArrayList<>();
+        try {
+            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                String[] p = line.split("\t", -1);
+                if (p.length == 9) {
+                    list.add(new Waypoint(
+                            p[0],
+                            p[1],
+                            p[2],
+                            Integer.parseInt(p[3]),
+                            Integer.parseInt(p[4]),
+                            Integer.parseInt(p[5]),
+                            Integer.parseUnsignedInt(p[6], 16),
+                            Integer.parseInt(p[7]),
+                            Boolean.parseBoolean(p[8])
+                    ));
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.debug("Failed to read waypoints from {}", file, e);
+        }
+        return list;
+    }
+
+    private static void writeWaypointsFile(Path worldDir, List<Waypoint> waypoints) {
+        Path file = worldDir.resolve("waypoints.txt");
+        StringBuilder sb = new StringBuilder();
+        for (Waypoint wp : waypoints) {
+            String safeName = wp.name().replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
+            sb.append(wp.id()).append('\t')
+                    .append(safeName).append('\t')
+                    .append(wp.dimensionKey()).append('\t')
+                    .append(wp.x()).append('\t')
+                    .append(wp.y()).append('\t')
+                    .append(wp.z()).append('\t')
+                    .append(Integer.toHexString(wp.color())).append('\t')
+                    .append(wp.iconIndex()).append('\t')
+                    .append(wp.visible()).append('\n');
+        }
+        try {
+            Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            LOGGER.warn("Failed to save waypoints to {}", file, e);
         }
     }
 
