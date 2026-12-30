@@ -46,11 +46,21 @@ public final class WorldMapScreen extends Screen {
     private static final Logger LOGGER = LoggerFactory.getLogger(RustMapClient.MOD_ID);
     private static final double KEY_PAN_PIXELS_PER_SEC = 440.0;
     private static final double KEY_ZOOM_PER_SEC = 2.6;
+    private static final double ULTRA_DENSE_MAX_BPP = 3.5;
     private static final double DENSE_STRUCTURE_MAX_BPP = 8.0;
     private static final double COMMON_STRUCTURE_MAX_BPP = 20.0;
     private static final double RARE_STRUCTURE_MAX_BPP = 56.0;
+    private static final int ULTRA_DENSE_MASK =
+            StructurePin.bit(StructurePin.MINESHAFT)
+                    | StructurePin.bit(StructurePin.AMETHYST_GEODE)
+                    | StructurePin.bit(StructurePin.BURIED_TREASURE)
+                    | StructurePin.bit(StructurePin.DESERT_WELL)
+                    | StructurePin.bit(StructurePin.NETHER_FOSSIL)
+                    | StructurePin.bit(StructurePin.END_GATEWAY);
     private static final int DENSE_STRUCTURES_MASK =
-            StructurePin.bit(StructurePin.SHIPWRECK)
+            ULTRA_DENSE_MASK
+                    | StructurePin.bit(StructurePin.SHIPWRECK)
+                    | StructurePin.bit(StructurePin.OCEAN_RUINS)
                     | StructurePin.bit(StructurePin.RUINED_PORTAL)
                     | StructurePin.bit(StructurePin.TRIAL_CHAMBERS)
                     | StructurePin.bit(StructurePin.IGLOO);
@@ -60,7 +70,8 @@ public final class WorldMapScreen extends Screen {
                     | StructurePin.bit(StructurePin.ANCIENT_CITY)
                     | StructurePin.bit(StructurePin.STRONGHOLD)
                     | StructurePin.bit(StructurePin.NETHER_FORTRESS)
-                    | StructurePin.bit(StructurePin.BASTION_REMNANT);
+                    | StructurePin.bit(StructurePin.BASTION_REMNANT)
+                    | StructurePin.bit(StructurePin.END_CITY_SHIP);
     private static final long STRUCTURE_QUERY_MIN_INTERVAL_NANOS = 120_000_000L;
 
     // Unified Obsidian Dark Design Tokens
@@ -94,10 +105,10 @@ public final class WorldMapScreen extends Screen {
     private static final int DRAWER_W = 210;
     private static final int TAB_H = 20;
     private static final int ROW_H = 20;
-    private static final int CTX_MENU_W = 148;
+    private static final int CTX_MENU_W = 182;
     private static final int CTX_HEADER_H = 19;
     private static final int CTX_ITEM_H = 20;
-    private static final int CTX_ITEM_COUNT = 4;
+    private static final int CTX_ITEM_COUNT = 5;
     private static final int WP_DIALOG_W = 236;
     private static final int WP_DIALOG_H = 148;
     private static final int WARN_W = 310;
@@ -107,7 +118,7 @@ public final class WorldMapScreen extends Screen {
     private static final int TAB_BIOMES = 1;
     private static final int TAB_WAYPOINTS = 2;
 
-    // Cached Minecraft ItemStacks for all 16 structure kinds + map overlays
+    // Cached Minecraft ItemStacks for all 26 structure & feature kinds + map overlays
     private static final ItemStack[] STRUCTURE_ICONS = {
             new ItemStack(Items.BELL),               // 0: Village
             new ItemStack(Items.CROSSBOW),           // 1: Pillager Outpost
@@ -119,12 +130,22 @@ public final class WorldMapScreen extends Screen {
             new ItemStack(Items.SCULK_SENSOR),       // 7: Ancient City
             new ItemStack(Items.BLAZE_ROD),          // 8: Nether Fortress
             new ItemStack(Items.GOLD_BLOCK),         // 9: Bastion Remnant
-            new ItemStack(Items.ELYTRA),             // 10: End City
+            new ItemStack(Items.PURPUR_BLOCK),       // 10: End City
             new ItemStack(Items.ENDER_EYE),          // 11: Stronghold
             new ItemStack(Items.TRIAL_KEY),          // 12: Trial Chambers
             new ItemStack(Items.OAK_BOAT),           // 13: Shipwreck
             new ItemStack(Items.OBSIDIAN),           // 14: Ruined Portal
-            new ItemStack(Items.SNOWBALL)            // 15: Igloo
+            new ItemStack(Items.SNOWBALL),           // 15: Igloo
+            new ItemStack(Items.HEART_OF_THE_SEA),   // 16: Buried Treasure
+            new ItemStack(Items.RAIL),               // 17: Mineshaft
+            new ItemStack(Items.SEA_LANTERN),        // 18: Ocean Ruins
+            new ItemStack(Items.BRUSH),              // 19: Trail Ruins
+            new ItemStack(Items.CAMPFIRE),           // 20: Abandoned Camp (MC 26.4.1)
+            new ItemStack(Items.AMETHYST_CLUSTER),   // 21: Amethyst Geode
+            new ItemStack(Items.SANDSTONE),          // 22: Desert Well
+            new ItemStack(Items.BONE_BLOCK),         // 23: Nether Fossil
+            new ItemStack(Items.ELYTRA),             // 24: End City (with Ship / Elytra)
+            new ItemStack(Items.ENDER_PEARL)         // 25: End Gateway
     };
     private static final ItemStack ICON_SPAWN = new ItemStack(Items.COMPASS);
     private static final ItemStack ICON_DEATH = new ItemStack(Items.SKELETON_SKULL);
@@ -192,6 +213,7 @@ public final class WorldMapScreen extends Screen {
     private int ctxMenuX;
     private int ctxMenuY;
     private int ctxWorldX;
+    private int ctxWorldY = StructurePin.SURFACE_Y_NONE;
     private int ctxWorldZ;
 
     // Padded structure viewport cache with query throttling
@@ -204,7 +226,10 @@ public final class WorldMapScreen extends Screen {
     private int lastStructMaxZ = Integer.MIN_VALUE;
     private long lastStructQueryNanos;
 
-    private record HoveredMarker(String title, int x, int z, int accentColor) {
+    private record HoveredMarker(String title, int x, int y, boolean hasY, int z, int accentColor) {
+        static HoveredMarker surface(String title, int x, int z, int accentColor) {
+            return new HoveredMarker(title, x, 0, false, z, accentColor);
+        }
     }
 
     public WorldMapScreen(
@@ -420,8 +445,10 @@ public final class WorldMapScreen extends Screen {
                 && this.config.structureMask != 0
                 && currentBpp <= RARE_STRUCTURE_MAX_BPP) {
             int effectiveMask;
-            if (currentBpp <= DENSE_STRUCTURE_MAX_BPP) {
+            if (currentBpp <= ULTRA_DENSE_MAX_BPP) {
                 effectiveMask = this.config.structureMask;
+            } else if (currentBpp <= DENSE_STRUCTURE_MAX_BPP) {
+                effectiveMask = this.config.structureMask & ~ULTRA_DENSE_MASK;
             } else if (currentBpp <= COMMON_STRUCTURE_MAX_BPP) {
                 effectiveMask = this.config.structureMask & ~DENSE_STRUCTURES_MASK;
             } else {
@@ -467,7 +494,7 @@ public final class WorldMapScreen extends Screen {
         renderBottomCursorPill(guiGraphics, cursorBlockX, cursorBlockZ, cursorBiome);
 
         if (hovered != null && !this.ctxMenuOpen && !pointerOverUi) {
-            renderMarkerTooltip(guiGraphics, hovered, mouseX, mouseY);
+            renderMarkerTooltip(guiGraphics, hovered, px, pz, mouseX, mouseY);
         }
 
         if (!this.statusToast.isEmpty() && now < this.statusToastUntilNanos) {
@@ -555,11 +582,42 @@ public final class WorldMapScreen extends Screen {
             drawMapIconBadge(guiGraphics, icon, sx, sy, accent);
 
             if (!pointerOverUi && Math.abs(mouseX - sx) <= 9 && Math.abs(mouseY - sy) <= 9) {
-                String name = Component.translatable(StructurePin.translationKey(kind)).getString();
-                hovered = new HoveredMarker(name, pin.blockX(), pin.blockZ(), accent);
+                String name = formatStructureTitle(pin);
+                hovered = new HoveredMarker(
+                        name, pin.blockX(), pin.startY(), pin.hasStartY(), pin.blockZ(), accent);
             }
         }
         return hovered;
+    }
+
+    private static String formatStructureTitle(StructurePin pin) {
+        String base = Component.translatable(StructurePin.translationKey(pin.kind())).getString();
+        List<String> tags = new ArrayList<>(2);
+        if (pin.hasVariant(StructurePin.VARIANT_ABANDONED_VILLAGE)) {
+            tags.add(Component.translatable("variant.rustmap.zombie").getString());
+        }
+        if (pin.hasVariant(StructurePin.VARIANT_IGLOO_BASEMENT)) {
+            tags.add(Component.translatable("variant.rustmap.basement").getString());
+        }
+        if (pin.hasVariant(StructurePin.VARIANT_PORTAL_GIANT)) {
+            tags.add(Component.translatable("variant.rustmap.giant").getString());
+        }
+        if (pin.hasVariant(StructurePin.VARIANT_PORTAL_UNDERGROUND)) {
+            tags.add(Component.translatable("variant.rustmap.underground").getString());
+        }
+        if (pin.hasVariant(StructurePin.VARIANT_TREASURE_BASTION)) {
+            tags.add(Component.translatable("variant.rustmap.treasure").getString());
+        }
+        if (pin.hasVariant(StructurePin.VARIANT_MESA_MINESHAFT)) {
+            tags.add(Component.translatable("variant.rustmap.mesa").getString());
+        }
+        if (pin.hasVariant(StructurePin.VARIANT_BEACHED_SHIPWRECK)) {
+            tags.add(Component.translatable("variant.rustmap.beached").getString());
+        }
+        if (tags.isEmpty()) {
+            return base;
+        }
+        return base + " (" + String.join(", ", tags) + ")";
     }
 
     private HoveredMarker renderFoundBiomePin(
@@ -578,7 +636,8 @@ public final class WorldMapScreen extends Screen {
         guiGraphics.fill(sx - 5, sy - 5, sx + 6, sy + 6, this.foundBiomeColor);
         guiGraphics.fill(sx - 2, sy - 2, sx + 3, sy + 3, 0xFFFFFFFF);
         if (!pointerOverUi && Math.abs(mouseX - sx) <= 8 && Math.abs(mouseY - sy) <= 8) {
-            return new HoveredMarker(this.foundBiomeName, this.foundBiomeX, this.foundBiomeZ, this.foundBiomeColor);
+            return HoveredMarker.surface(
+                    this.foundBiomeName, this.foundBiomeX, this.foundBiomeZ, this.foundBiomeColor);
         }
         return null;
     }
@@ -591,23 +650,35 @@ public final class WorldMapScreen extends Screen {
             int mouseY,
             boolean pointerOverUi
     ) {
+        int spawnX;
+        int spawnZ;
         var respawn = level.getRespawnData();
-        if (respawn == null || !respawn.dimension().identifier().toString().equals(dimKey)) {
+        if (respawn != null && respawn.dimension().identifier().toString().equals(dimKey)) {
+            BlockPos pos = respawn.pos();
+            spawnX = pos.getX();
+            spawnZ = pos.getZ();
+        } else if (dimKey.endsWith("overworld")) {
+            Optional<int[]> est = this.bridge.estimateWorldSpawn();
+            if (est.isEmpty()) {
+                return null;
+            }
+            spawnX = est.get()[0];
+            spawnZ = est.get()[1];
+        } else {
             return null;
         }
-        BlockPos pos = respawn.pos();
         double bpp = this.camera.blocksPerPixel();
-        int sx = (int) Math.round(this.width * 0.5 + (pos.getX() - this.camera.centerX()) / bpp);
-        int sy = (int) Math.round(this.height * 0.5 + (pos.getZ() - this.camera.centerZ()) / bpp);
+        int sx = (int) Math.round(this.width * 0.5 + (spawnX - this.camera.centerX()) / bpp);
+        int sy = (int) Math.round(this.height * 0.5 + (spawnZ - this.camera.centerZ()) / bpp);
         if (sx < -16 || sx > this.width + 16 || sy < -16 || sy > this.height + 16) {
             return null;
         }
         drawMapIconBadge(guiGraphics, ICON_SPAWN, sx, sy, COL_SPAWN_ACCENT);
         if (!pointerOverUi && Math.abs(mouseX - sx) <= 9 && Math.abs(mouseY - sy) <= 9) {
-            return new HoveredMarker(
+            return HoveredMarker.surface(
                     Component.translatable("screen.rustmap.world_spawn").getString(),
-                    pos.getX(),
-                    pos.getZ(),
+                    spawnX,
+                    spawnZ,
                     COL_SPAWN_ACCENT
             );
         }
@@ -642,7 +713,7 @@ public final class WorldMapScreen extends Screen {
                 if (i > 0) {
                     label = label + " #" + (i + 1);
                 }
-                hovered = new HoveredMarker(label, dp.x(), dp.z(), COL_DEATH_ACCENT);
+                hovered = new HoveredMarker(label, dp.x(), dp.y(), true, dp.z(), COL_DEATH_ACCENT);
             }
         }
         return hovered;
@@ -676,7 +747,7 @@ public final class WorldMapScreen extends Screen {
             guiGraphics.text(this.font, wp.name(), sx - lw / 2 + 3, sy + 12, COL_TEXT_PRIMARY, false);
 
             if (!pointerOverUi && Math.abs(mouseX - sx) <= 10 && Math.abs(mouseY - sy) <= 10) {
-                hovered = new HoveredMarker(wp.name(), wp.x(), wp.z(), wp.color());
+                hovered = new HoveredMarker(wp.name(), wp.x(), wp.y(), true, wp.z(), wp.color());
             }
         }
         return hovered;
@@ -1322,16 +1393,38 @@ public final class WorldMapScreen extends Screen {
     private void renderMarkerTooltip(
             GuiGraphicsExtractor guiGraphics,
             HoveredMarker marker,
+            double playerX,
+            double playerZ,
             int mouseX,
             int mouseY
     ) {
-        String text = String.format(Locale.ROOT, "%s  •  %d, %d", marker.title(), marker.x(), marker.z());
+        int dist = (int) Math.round(Math.hypot(marker.x() - playerX, marker.z() - playerZ));
+        String coords = marker.hasY()
+                ? String.format(Locale.ROOT, "%d, %d, %d", marker.x(), marker.y(), marker.z())
+                : String.format(Locale.ROOT, "%d, %d", marker.x(), marker.z());
+        String text = String.format(Locale.ROOT, "%s  •  %s  •  %dm", marker.title(), coords, dist);
         int tw = this.font.width(text) + 16;
         int tx = Math.min(this.width - tw - 8, mouseX + 12);
         int ty = Math.max(TOP_Y + TOP_H + 6, mouseY - 22);
         drawGlassBox(guiGraphics, tx, ty, tw, 18, COL_PANEL_BG, COL_BORDER_ACTIVE);
         guiGraphics.fill(tx + 1, ty + 1, tx + 3, ty + 17, marker.accentColor());
         guiGraphics.text(this.font, text, tx + 8, ty + 5, COL_TEXT_PRIMARY, true);
+    }
+
+    private Component linkedDimensionMenuLabel() {
+        String dim = activeDimensionKey();
+        if (dim.contains("nether")) {
+            int owX = this.ctxWorldX * 8;
+            int owZ = this.ctxWorldZ * 8;
+            return Component.translatable("screen.rustmap.ctx_ow_coords", owX + ", " + owZ);
+        }
+        if (dim.endsWith("overworld")) {
+            int nX = Math.floorDiv(this.ctxWorldX, 8);
+            int nZ = Math.floorDiv(this.ctxWorldZ, 8);
+            return Component.translatable("screen.rustmap.ctx_nether_coords", nX + ", " + nZ);
+        }
+        int dist0 = (int) Math.round(Math.hypot(this.ctxWorldX, this.ctxWorldZ));
+        return Component.translatable("screen.rustmap.ctx_origin_dist", dist0 + "m");
     }
 
     private void renderContextMenu(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY) {
@@ -1342,14 +1435,17 @@ public final class WorldMapScreen extends Screen {
         drawGlassBox(guiGraphics, x, y, CTX_MENU_W, menuH, COL_PANEL_BG, COL_BORDER_ACTIVE);
         guiGraphics.fill(x + 1, y + 1, x + CTX_MENU_W - 1, y + CTX_HEADER_H, COL_PANEL_HEADER);
         guiGraphics.fill(x + 1, y + CTX_HEADER_H, x + CTX_MENU_W - 1, y + CTX_HEADER_H + 1, COL_BORDER);
-        String header = String.format(Locale.ROOT, "X %d, Z %d", this.ctxWorldX, this.ctxWorldZ);
+        String header = (this.ctxWorldY != StructurePin.SURFACE_Y_NONE)
+                ? String.format(Locale.ROOT, "X %d, Y %d, Z %d", this.ctxWorldX, this.ctxWorldY, this.ctxWorldZ)
+                : String.format(Locale.ROOT, "X %d, Z %d", this.ctxWorldX, this.ctxWorldZ);
         guiGraphics.text(this.font, header, x + 8, y + 6, COL_TEXT_SECONDARY, true);
 
         Component[] labels = {
                 Component.translatable("screen.rustmap.ctx_teleport"),
                 Component.translatable("screen.rustmap.ctx_add_waypoint"),
                 Component.translatable("screen.rustmap.ctx_copy"),
-                Component.translatable("screen.rustmap.ctx_center")
+                Component.translatable("screen.rustmap.ctx_center"),
+                linkedDimensionMenuLabel()
         };
 
         for (int i = 0; i < labels.length; i++) {
@@ -1506,7 +1602,41 @@ public final class WorldMapScreen extends Screen {
         showToast(created.name() + " (" + created.x() + ", " + created.z() + ")");
     }
 
+    /** Parses {@code "X Z"} or {@code "X, Z"} in the search box and jumps directly there (like mcseedshare). */
+    private boolean tryJumpToTypedCoordinates() {
+        if (this.searchBox == null) {
+            return false;
+        }
+        String raw = this.searchBox.getValue().trim();
+        if (raw.isEmpty()) {
+            return false;
+        }
+        String[] parts = raw.replace(',', ' ').trim().split("\\s+");
+        if (parts.length != 2 && parts.length != 3) {
+            return false;
+        }
+        try {
+            int tx = Integer.parseInt(parts[0]);
+            int tz = Integer.parseInt(parts[parts.length - 1]);
+            if (Math.abs(tx) > 30_000_000 || Math.abs(tz) > 30_000_000) {
+                return false;
+            }
+            this.camera.centerOn(tx, tz);
+            if (this.camera.blocksPerPixel() > 4.0) {
+                this.camera.resetZoom();
+            }
+            this.searchBox.setFocused(false);
+            showToast("X " + tx + ", Z " + tz);
+            return true;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
+
     private void jumpToNearestFilteredStructure() {
+        if (tryJumpToTypedCoordinates()) {
+            return;
+        }
         if (!this.config.enableStructurePrediction) {
             this.structWarnOpen = true;
             syncEditBoxVisibility();
@@ -1542,7 +1672,7 @@ public final class WorldMapScreen extends Screen {
             if (this.camera.blocksPerPixel() > 8.0) {
                 this.camera.resetZoom();
             }
-            String name = Component.translatable(StructurePin.translationKey(pin.kind())).getString();
+            String name = formatStructureTitle(pin);
             showToast(name + " (" + pin.blockX() + ", " + pin.blockZ() + ")");
             if (this.searchBox != null) {
                 this.searchBox.setFocused(false);
@@ -1645,29 +1775,49 @@ public final class WorldMapScreen extends Screen {
             playClickSound();
         }
         if (idx == 0) {
-            teleportTo(this.ctxWorldX, this.ctxWorldZ);
+            teleportTo(this.ctxWorldX, this.ctxWorldY, this.ctxWorldZ);
         } else if (idx == 1) {
             openWaypointDialog(this.ctxWorldX, this.ctxWorldZ);
         } else if (idx == 2) {
             if (this.minecraft != null) {
-                this.minecraft.keyboardHandler.setClipboard(this.ctxWorldX + " " + this.ctxWorldZ);
-                showToast(Component.translatable("screen.rustmap.copied_toast",
-                        this.ctxWorldX + " " + this.ctxWorldZ).getString());
+                String clip = (this.ctxWorldY != StructurePin.SURFACE_Y_NONE)
+                        ? (this.ctxWorldX + " " + this.ctxWorldY + " " + this.ctxWorldZ)
+                        : (this.ctxWorldX + " " + this.ctxWorldZ);
+                this.minecraft.keyboardHandler.setClipboard(clip);
+                showToast(Component.translatable("screen.rustmap.copied_toast", clip).getString());
             }
         } else if (idx == 3) {
             this.camera.centerOn(this.ctxWorldX, this.ctxWorldZ);
+        } else if (idx == 4 && this.minecraft != null) {
+            String dim = activeDimensionKey();
+            String clip;
+            if (dim.contains("nether")) {
+                clip = (this.ctxWorldX * 8) + " " + (this.ctxWorldZ * 8);
+            } else if (dim.endsWith("overworld")) {
+                clip = Math.floorDiv(this.ctxWorldX, 8) + " " + Math.floorDiv(this.ctxWorldZ, 8);
+            } else {
+                clip = this.ctxWorldX + " " + this.ctxWorldZ;
+            }
+            this.minecraft.keyboardHandler.setClipboard(clip);
+            showToast(Component.translatable("screen.rustmap.copied_toast", clip).getString());
         }
         return true;
     }
 
     private void teleportTo(int blockX, int blockZ) {
+        teleportTo(blockX, StructurePin.SURFACE_Y_NONE, blockZ);
+    }
+
+    private void teleportTo(int blockX, int explicitY, int blockZ) {
         Minecraft mc = this.minecraft;
         if (mc == null || mc.player == null || mc.level == null) {
             return;
         }
         String dimKey = mc.level.dimension().identifier().toString();
         int targetY;
-        if (dimKey.contains("nether")) {
+        if (explicitY != StructurePin.SURFACE_Y_NONE) {
+            targetY = explicitY + 2;
+        } else if (dimKey.contains("nether")) {
             targetY = 72;
         } else if (mc.level.hasChunk(blockX >> 4, blockZ >> 4)) {
             int surfaceY = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, blockX, blockZ);
@@ -2083,7 +2233,24 @@ public final class WorldMapScreen extends Screen {
                 playClickSound();
                 int menuH = CTX_HEADER_H + CTX_ITEM_H * CTX_ITEM_COUNT + 6;
                 this.ctxWorldX = this.camera.screenToBlockX(event.x(), this.width);
+                this.ctxWorldY = StructurePin.SURFACE_Y_NONE;
                 this.ctxWorldZ = this.camera.screenToBlockZ(event.y(), this.height);
+                // Snap RMB target to hovered structure pin (preserving exact underground Y!)
+                if (this.config.enableStructurePrediction && !this.cachedStructures.isEmpty()) {
+                    double bpp = this.camera.blocksPerPixel();
+                    double halfW = this.width * 0.5;
+                    double halfH = this.height * 0.5;
+                    for (StructurePin pin : this.cachedStructures) {
+                        int sx = (int) Math.round(halfW + (pin.blockX() - this.camera.centerX()) / bpp);
+                        int sy = (int) Math.round(halfH + (pin.blockZ() - this.camera.centerZ()) / bpp);
+                        if (Math.abs(event.x() - sx) <= 10 && Math.abs(event.y() - sy) <= 10) {
+                            this.ctxWorldX = pin.blockX();
+                            this.ctxWorldY = pin.startY();
+                            this.ctxWorldZ = pin.blockZ();
+                            break;
+                        }
+                    }
+                }
                 this.ctxMenuX = Math.max(6, Math.min(this.width - CTX_MENU_W - 6, (int) event.x()));
                 this.ctxMenuY = Math.max(TOP_Y + TOP_H + 4, Math.min(this.height - menuH - 6, (int) event.y()));
                 this.ctxMenuOpen = true;
@@ -2167,6 +2334,9 @@ public final class WorldMapScreen extends Screen {
         if (this.searchBox != null && this.searchBox.isFocused()) {
             if (key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER) {
                 playClickSound();
+                if (tryJumpToTypedCoordinates()) {
+                    return true;
+                }
                 if (this.activeTab == TAB_STRUCTURES) {
                     jumpToNearestFilteredStructure();
                 } else if (this.activeTab == TAB_BIOMES) {

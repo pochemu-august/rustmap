@@ -231,6 +231,60 @@ impl XoroshiroRandom {
     fn next_bits(&mut self, bits: u32) -> u64 {
         self.next_u64() >> (64 - bits)
     }
+
+    /// Generates a float in `[0.0, 1.0)` (`XoroshiroRandomSource.nextFloat()`).
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn next_float(&mut self) -> f32 {
+        (self.next_bits(24) as f32) * 5.960_464_5e-8_f32
+    }
+
+    /// Exact `WorldgenRandom(XoroshiroRandomSource).nextLong()` (`(nextInt() << 32) + nextInt()`),
+    /// matching `cubiomes` `xNextLongJ`.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn next_long_j(&mut self) -> i64 {
+        let a = i64::from((self.next_u64() >> 32) as i32);
+        let b = i64::from((self.next_u64() >> 32) as i32);
+        (a << 32).wrapping_add(b)
+    }
+
+    /// Exact `WorldgenRandom(XoroshiroRandomSource).nextInt(bound)` via 31-bit `BaseRandomSource`,
+    /// matching `cubiomes` `xNextIntJ`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bound <= 0`.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn next_int_j(&mut self, bound: i32) -> i32 {
+        assert!(bound > 0, "bound must be positive");
+        let m = bound - 1;
+        if (m & bound) == 0 {
+            let x = i64::from(bound) * ((self.next_u64() >> 33) as i64);
+            return (x >> 31) as i32;
+        }
+        loop {
+            let bits = (self.next_u64() >> 33) as i32;
+            let val = bits % bound;
+            if bits.wrapping_sub(val).wrapping_add(m) >= 0 {
+                return val;
+            }
+        }
+    }
+}
+
+/// Computes `WorldgenRandom.setDecorationSeed(worldSeed, blockX, blockZ)` for MC 1.18–26.4.1
+/// (`cubiomes` `getPopulationSeed`).
+#[inline]
+pub fn get_population_seed(world_seed: i64, block_x: i32, block_z: i32) -> i64 {
+    let mut xr = XoroshiroRandom::from_seed(world_seed);
+    let a = xr.next_long_j() | 1;
+    let b = xr.next_long_j() | 1;
+    (i64::from(block_x)
+        .wrapping_mul(a)
+        .wrapping_add(i64::from(block_z).wrapping_mul(b)))
+        ^ world_seed
 }
 
 impl McRandom for XoroshiroRandom {
@@ -344,6 +398,38 @@ impl LegacyRandom {
     #[inline]
     pub fn next_i32(&mut self) -> i32 {
         self.next(32)
+    }
+
+    /// Generates `bits` pseudo-random bits (`1..=32`) (`java.util.Random.next(bits)`).
+    #[inline]
+    pub fn next_bits(&mut self, bits: u32) -> i32 {
+        self.next(bits)
+    }
+
+    /// Generates a float in `[0.0, 1.0)` (`java.util.Random.nextFloat()`).
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn next_float(&mut self) -> f32 {
+        (self.next(24) as f32) / ((1 << 24) as f32)
+    }
+
+    /// Fast `O(log n)` jump ahead by `n` LCG steps (`cubiomes` `skipNextN`).
+    #[inline]
+    pub fn skip_n(&mut self, mut n: u64) {
+        let mut m: u64 = 1;
+        let mut a: u64 = 0;
+        let mut im: u64 = Self::MULT;
+        let mut ia: u64 = Self::ADD;
+        while n > 0 {
+            if (n & 1) != 0 {
+                m = m.wrapping_mul(im);
+                a = im.wrapping_mul(a).wrapping_add(ia);
+            }
+            ia = (im.wrapping_add(1)).wrapping_mul(ia);
+            im = im.wrapping_mul(im);
+            n >>= 1;
+        }
+        self.seed = (self.seed.wrapping_mul(m).wrapping_add(a)) & Self::MASK;
     }
 
     #[inline]

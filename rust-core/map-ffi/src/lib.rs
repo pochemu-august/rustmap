@@ -27,7 +27,7 @@ use map_gen::{
 use rayon::prelude::*;
 
 /// Current C-ABI contract version.
-pub const RM_ABI_VERSION: u32 = 9;
+pub const RM_ABI_VERSION: u32 = 10;
 
 /// Overlay flag bit 0: render explored real chunks on top of the biome seed map.
 pub const RM_OVERLAY_REAL_CHUNKS: u32 = 1 << 0;
@@ -437,7 +437,7 @@ pub unsafe extern "C" fn rm_find_structures(
             let raw = RmStructurePin {
                 block_x: pin.block_x,
                 block_z: pin.block_z,
-                kind: u32::from(pin.kind as u8),
+                kind: pin.pack_kind_metadata(),
             };
             // SAFETY: `out_pins` has room for `cap >= pins.len()` elements.
             unsafe { out_pins.add(i).write_unaligned(raw) };
@@ -496,7 +496,7 @@ pub unsafe extern "C" fn rm_find_nearest_structure(
             let raw = RmStructurePin {
                 block_x: pin.block_x,
                 block_z: pin.block_z,
-                kind: u32::from(pin.kind as u8),
+                kind: pin.pack_kind_metadata(),
             };
             // SAFETY: non-null writable pointers.
             unsafe {
@@ -506,6 +506,49 @@ pub unsafe extern "C" fn rm_find_nearest_structure(
         } else {
             // SAFETY: non-null writable pointer.
             unsafe { out_found.write_unaligned(0) };
+        }
+        RmStatus::Ok
+    });
+    status as i32
+}
+
+/// Estimates the Overworld world spawn point `(out_x, out_z)` from the world seed (`cubiomes`
+/// `estimateSpawn` + `getSpawn`). Sets `*out_found = 1` when a seed is configured, else `0`.
+///
+/// # Safety
+///
+/// `ctx` must be null or a live context not mutated concurrently.
+/// `out_x`, `out_z`, and `out_found` must be non-null writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_estimate_spawn(
+    ctx: *const RmContext,
+    out_x: *mut i32,
+    out_z: *mut i32,
+    out_found: *mut u8,
+) -> i32 {
+    let status = guard(RmStatus::Panic, || {
+        // SAFETY: shared context pointer per contract.
+        let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+            return RmStatus::NullPointer;
+        };
+        if out_x.is_null() || out_z.is_null() || out_found.is_null() {
+            return RmStatus::NullPointer;
+        }
+        let Some(biome_gen) = ctx.biome_gen.as_ref() else {
+            // SAFETY: non-null writable pointer.
+            unsafe { out_found.write_unaligned(0) };
+            return RmStatus::Ok;
+        };
+        let pos = if let Ok(mut sc) = ctx.structure_cache.lock() {
+            sc.world_spawn(biome_gen)
+        } else {
+            map_gen::estimate_world_spawn(biome_gen)
+        };
+        // SAFETY: non-null writable pointers.
+        unsafe {
+            out_x.write_unaligned(pos.0);
+            out_z.write_unaligned(pos.1);
+            out_found.write_unaligned(1);
         }
         RmStatus::Ok
     });
@@ -1046,7 +1089,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_struct_layouts_are_pinned() {
-        assert_eq!(rm_abi_version(), 9);
+        assert_eq!(rm_abi_version(), 10);
         assert_eq!(size_of::<RmPlayerInfo>(), 56);
         assert_eq!(align_of::<RmPlayerInfo>(), 4);
         assert_eq!(size_of::<RmCacheStats>(), 48);

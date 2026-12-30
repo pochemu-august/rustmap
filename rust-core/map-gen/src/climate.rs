@@ -13,6 +13,7 @@ use crate::biome_table::{
     BIOME_END_MIDLANDS, BIOME_ICE_CAVES, BIOME_LUSH_CAVES, BIOME_SMALL_END_ISLANDS,
     BIOME_SULFUR_CAVES, BIOME_THE_END, ClimateEntry, NETHER_ENTRIES, OVERWORLD_ENTRIES,
 };
+use crate::cubiomes_ext::EndSurfaceNoise;
 use crate::rng::{LegacyRandom, McRandom, XoroshiroRandom};
 use crate::rtree::ClimateRTree;
 use crate::splines::{SplineInput, overworld_depth, overworld_offset, preliminary_surface_level};
@@ -87,8 +88,8 @@ fn overworld_3d_rtree() -> &'static ClimateRTree {
     static TREE_3D: OnceLock<ClimateRTree> = OnceLock::new();
     TREE_3D.get_or_init(|| {
         let mut entries = Vec::with_capacity(OVERWORLD_ENTRIES.len() * 2 + 5);
-        entries.extend_from_slice(OVERWORLD_ENTRIES);
         for &e in OVERWORLD_ENTRIES {
+            entries.push(e);
             let mut deep = e;
             deep.depth = [10_000, 10_000];
             entries.push(deep);
@@ -182,8 +183,9 @@ pub struct WorldBiomeGenerator {
     // Nether (LegacyRandomSource)
     nether_temp: NormalNoise,
     nether_veg: NormalNoise,
-    // The End (LegacyRandomSource + consumeCount(17292) + SimplexNoise)
+    // The End (LegacyRandomSource + consumeCount(17292) + SimplexNoise + 3D SurfaceNoise)
     end_island: SimplexNoise,
+    end_surface: EndSurfaceNoise,
 }
 
 impl WorldBiomeGenerator {
@@ -230,6 +232,7 @@ impl WorldBiomeGenerator {
         let mut end_rng = LegacyRandom::new(seed);
         end_rng.consume_count(17_292);
         let end_island = SimplexNoise::new(&mut end_rng, true);
+        let end_surface = EndSurfaceNoise::new(seed);
 
         Self {
             seed,
@@ -242,6 +245,7 @@ impl WorldBiomeGenerator {
             nether_temp,
             nether_veg,
             end_island,
+            end_surface,
         }
     }
 
@@ -249,6 +253,37 @@ impl WorldBiomeGenerator {
     #[inline]
     pub fn seed(&self) -> i64 {
         self.seed
+    }
+
+    /// Returns The End 2D island [`SimplexNoise`].
+    #[inline]
+    pub fn end_island(&self) -> &SimplexNoise {
+        &self.end_island
+    }
+
+    /// Returns The End 3D [`EndSurfaceNoise`] used for exact End City terrain height checks.
+    #[inline]
+    pub fn end_surface(&self) -> &EndSurfaceNoise {
+        &self.end_surface
+    }
+
+    /// Samples quantized 6D Overworld surface climate parameters `[T, H, C, E, 0, W]` at quart `(qx, qz)`.
+    #[inline]
+    pub fn sample_overworld_climate_np6(&self, qx: i32, qz: i32) -> [i64; 6] {
+        let bx = f64::from(qx << 2);
+        let bz = f64::from(qz << 2);
+        let sx = f64::from(self.ow_offset.get(bx * 0.25, 0.0, bz * 0.25) * 4.0);
+        let sz = f64::from(self.ow_offset.get(bz * 0.25, bx * 0.25, 0.0) * 4.0);
+        let nx = bx * 0.25 + sx;
+        let nz = bz * 0.25 + sz;
+        [
+            quantize_coord(self.ow_temp.get(nx, 0.0, nz)),
+            quantize_coord(self.ow_veg.get(nx, 0.0, nz)),
+            quantize_coord(self.ow_cont.get(nx, 0.0, nz)),
+            quantize_coord(self.ow_eros.get(nx, 0.0, nz)),
+            0,
+            quantize_coord(self.ow_ridge.get(nx, 0.0, nz)),
+        ]
     }
 
     /// Samples the exact vanilla Minecraft 26.4.1 biome at **quart** coordinates `(qx, qz)`
@@ -339,12 +374,12 @@ impl WorldBiomeGenerator {
         self.sample_overworld_quart_3d(block_x >> 2, block_y >> 2, block_z >> 2)
     }
 
-    /// Exact vanilla 3D check for `deep_dark` at Ancient City height (`y = -51`) via exact
+    /// Exact vanilla 3D check for `deep_dark` at Ancient City start height (`y = -27`) via exact
     /// `overworld/depth` spline + 6D R-tree.
     #[inline]
     pub fn is_deep_dark_at(&self, block_x: i32, block_z: i32) -> bool {
         biome_name(
-            self.sample_overworld_block_3d(block_x, -51, block_z)
+            self.sample_overworld_block_3d(block_x, -27, block_z)
                 .biome_id,
         ) == "deep_dark"
     }

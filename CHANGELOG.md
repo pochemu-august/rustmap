@@ -2,6 +2,21 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [0.8.0] - 2026-12-30
+
+### Added
+- **Full Safe-Rust Port of `cubiomes` Engine (`map-gen/src/cubiomes_ext.rs`) + Minecraft 26.4.1 Extensions:**
+  - **All 26 Structures & Features:** Added **Buried Treasure**, **Mineshaft** (with Badlands surface variant), **Ocean Ruins**, **Trail Ruins**, **Abandoned Camp** (new in MC 26.4.1), **Amethyst Geode** (with exact Y), **Desert Well**, **Nether Fossil**, **End City (with Elytra Ship)** via full recursive `EndCityPieces` collision solver, and **End Gateway**.
+  - **Exact Jigsaw & Rotated Bounding-Box Solvers:** Ported `cubiomes` `getVariant` + `isViableStructurePos` + `isViableStructureTerrain` + 3D `EndSurfaceNoise` (`isViableEndCityTerrain`) for **Ancient City** (rotated `city_center`/`city_anchor` at `Y = -27`), **Village** (all 5 biome pools + **Zombie/Abandoned Village** detection), **Bastion Remnant** (**Treasure Bastion** detection + 1.18+ Fortress fallback in `basalt_deltas`), **Pillager Outpost** (`±15` rotated sample), **Trial Chambers** (exact `Y` in `-40..-20`), **Ocean Monument** (`Y = 36` deep ocean + 29-block ocean/river volume), **Igloo** (**Basement** detection), **Ruined Portal** (**Giant** & **Underground** flags), and **Shipwreck** (**Beached** flag).
+  - **Exact Seed World Spawn Estimator (`rm_estimate_spawn`, C-ABI v10):** Ported `cubiomes` 1.21.2+ `estimateSpawn` + `11×11` dry-land `getSpawn` refinement.
+  - **mcseedshare-style In-Game Atlas Tools:** Typed `X, Z` coordinate jump right from the search bar, **Nether ↔ Overworld (`÷8 / ×8`) coordinate calculator** in the right-click menu, rich structure tooltips with variant tags, `Y` height, and distance (`m`) from player, and smart RMB snapping + underground `Y` teleportation.
+  - **All 66 MC 26.4.1 Biomes in Biome Finder:** Added `Lush Caves`, `Dripstone Caves`, `Sulfur Caves` (26.4.1), and `Ice Caves` (26.4.1).
+  - Bundled `THIRD_PARTY_NOTICES.md` preserving the MIT attribution for `Cubitect/cubiomes`.
+
+### Fixed
+- **100% Exact MC 26.4.1 Stronghold Placement:** Added all 4 non-deep-dark cave biomes (`dripstone_caves`, `lush_caves`, `sulfur_caves`, `ice_caves`) from MC 26.4.1's `#minecraft:stronghold_biased_to` tag, resolving Stronghold staircase offsets at `Y = 0`.
+- **Ancient City Pin Accuracy:** Fixed missing center Ancient Cities caused by sampling `Y = -51` without Jigsaw `city_anchor` rotation instead of exact `Y = -27` rotated `city_center`.
+
 ## [0.7.0] - 2026-12-30
 
 ### Added

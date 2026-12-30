@@ -33,7 +33,7 @@ public final class RustMapConfig {
     public boolean structureDisclaimerAccepted = false;
     public int structureSearchRadius = 48_000;
     public int maxStructurePins = 320;
-    public int structureMask = StructurePin.ALL_MASK;
+    public int structureMask = StructurePin.DEFAULT_MASK;
 
     // Map layers & markers
     public boolean showRealChunks = true;
@@ -68,7 +68,12 @@ public final class RustMapConfig {
                 getInt(props, "structureSearchRadius", 48_000), RADIUS_OPTIONS, 48_000);
         this.maxStructurePins = clampOption(
                 getInt(props, "maxStructurePins", 320), MAX_PINS_OPTIONS, 320);
-        this.structureMask = getInt(props, "structureMask", StructurePin.ALL_MASK) & StructurePin.ALL_MASK;
+        int rawMask = getInt(props, "structureMask", StructurePin.DEFAULT_MASK);
+        // Migrate pre-v0.8 16-bit full mask (65535) to the new 26-structure DEFAULT_MASK.
+        if (rawMask == 0xFFFF) {
+            rawMask = StructurePin.DEFAULT_MASK;
+        }
+        this.structureMask = rawMask & StructurePin.ALL_MASK;
 
         this.showRealChunks = getBool(props, "showRealChunks", true);
         this.showChunkGrid = getBool(props, "showChunkGrid", false);
@@ -120,7 +125,7 @@ public final class RustMapConfig {
         this.structureDisclaimerAccepted = false;
         this.structureSearchRadius = 48_000;
         this.maxStructurePins = 320;
-        this.structureMask = StructurePin.ALL_MASK;
+        this.structureMask = StructurePin.DEFAULT_MASK;
         this.showRealChunks = true;
         this.showChunkGrid = false;
         this.showSlimeChunks = false;

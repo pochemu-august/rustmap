@@ -92,6 +92,7 @@ jar {
 	from(licenseFile) {
 		rename { "${it}_${projectName}" }
 	}
+	from(layout.projectDirectory.file('../THIRD_PARTY_NOTICES.md'))
 }
 
 // ---------------------------------------------------------------------------

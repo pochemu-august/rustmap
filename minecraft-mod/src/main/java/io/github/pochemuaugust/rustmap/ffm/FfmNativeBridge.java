@@ -128,6 +128,7 @@ public final class FfmNativeBridge implements NativeBridge {
     private final MethodHandle fnSampleBiomeName;
     private final MethodHandle fnFindStructures;
     private final MethodHandle fnFindNearestStructure;
+    private final MethodHandle fnEstimateSpawn;
     private final MethodHandle fnFindNearestBiome;
     private final MethodHandle fnRender2dMap;
     private final MethodHandle fnContextDescribe;
@@ -224,6 +225,14 @@ public final class FfmNativeBridge implements NativeBridge {
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS
+                    ));
+            this.fnEstimateSpawn = downcall(linker, lookup, "rm_estimate_spawn",
+                    FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS
                     ));
@@ -460,7 +469,7 @@ public final class FfmNativeBridge implements NativeBridge {
             List<StructurePin> list = new ArrayList<>(written);
             for (int i = 0; i < written; i++) {
                 long base = i * STRUCTURE_PIN_STRIDE;
-                list.add(new StructurePin(
+                list.add(StructurePin.fromPacked(
                         buf.get(ValueLayout.JAVA_INT, base + OFF_SP_X),
                         buf.get(ValueLayout.JAVA_INT, base + OFF_SP_Z),
                         buf.get(ValueLayout.JAVA_INT, base + OFF_SP_KIND)
@@ -505,7 +514,7 @@ public final class FfmNativeBridge implements NativeBridge {
             if (foundSeg.get(ValueLayout.JAVA_BYTE, 0L) == 0) {
                 return Optional.empty();
             }
-            return Optional.of(new StructurePin(
+            return Optional.of(StructurePin.fromPacked(
                     pinSeg.get(ValueLayout.JAVA_INT, OFF_SP_X),
                     pinSeg.get(ValueLayout.JAVA_INT, OFF_SP_Z),
                     pinSeg.get(ValueLayout.JAVA_INT, OFF_SP_KIND)
@@ -514,6 +523,31 @@ public final class FfmNativeBridge implements NativeBridge {
             throw e;
         } catch (Throwable t) {
             throw new NativeBridgeException("rm_find_nearest_structure invocation failed", t);
+        }
+    }
+
+    @Override
+    public Optional<int[]> estimateWorldSpawn() {
+        ensureOpen();
+        try (Arena callArena = Arena.ofConfined()) {
+            MemorySegment outX = callArena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outZ = callArena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outFound = callArena.allocate(ValueLayout.JAVA_BYTE);
+            int status = (int) this.fnEstimateSpawn.invokeExact(this.context, outX, outZ, outFound);
+            if (status != STATUS_OK) {
+                throw statusException("rm_estimate_spawn", status);
+            }
+            if (outFound.get(ValueLayout.JAVA_BYTE, 0L) == 0) {
+                return Optional.empty();
+            }
+            return Optional.of(new int[]{
+                    outX.get(ValueLayout.JAVA_INT, 0L),
+                    outZ.get(ValueLayout.JAVA_INT, 0L)
+            });
+        } catch (NativeBridgeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new NativeBridgeException("rm_estimate_spawn invocation failed", t);
         }
     }
 

@@ -155,6 +155,65 @@ impl PerlinNoise {
 
         lerp(w, y0, y1)
     }
+
+    /// Full `f64` 3D Perlin noise evaluation with optional vertical clamping (`yamp`, `ymin`),
+    /// matching `ImprovedNoise.noise(x, y, z, yScale, yMax)` and `cubiomes` `samplePerlin`.
+    #[inline]
+    #[allow(clippy::many_single_char_names, clippy::cast_possible_truncation)]
+    pub fn get_f64_clamped(&self, x: f64, y: f64, z: f64, yamp: f64, ymin: f64) -> f64 {
+        let dx = wrap(x) + self.offset_x;
+        let dy = wrap(y) + self.offset_y;
+        let dz = wrap(z) + self.offset_z;
+
+        let ix = dx.floor() as i32;
+        let iy = dy.floor() as i32;
+        let iz = dz.floor() as i32;
+
+        let fx = dx - f64::from(ix);
+        let mut fy = dy - f64::from(iy);
+        let fz = dz - f64::from(iz);
+
+        let u = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+        let v = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+        let w = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
+
+        if yamp != 0.0 {
+            let yclamp = ymin.min(fy);
+            fy -= (yclamp / yamp).floor() * yamp;
+        }
+
+        let a = self.p(ix) + iy;
+        let aa = self.p(a) + iz;
+        let ab = self.p(a + 1) + iz;
+        let b = self.p(ix + 1) + iy;
+        let ba = self.p(b) + iz;
+        let bb = self.p(b + 1) + iz;
+
+        let grad64 = |hash: i32, gx: f64, gy: f64, gz: f64| -> f64 {
+            #[allow(clippy::cast_sign_loss)]
+            let g = GRADIENT[(hash as usize) & 15];
+            f64::from(g[0]) * gx + f64::from(g[1]) * gy + f64::from(g[2]) * gz
+        };
+
+        let g000 = grad64(self.p(aa), fx, fy, fz);
+        let g100 = grad64(self.p(ba), fx - 1.0, fy, fz);
+        let g010 = grad64(self.p(ab), fx, fy - 1.0, fz);
+        let g110 = grad64(self.p(bb), fx - 1.0, fy - 1.0, fz);
+        let g001 = grad64(self.p(aa + 1), fx, fy, fz - 1.0);
+        let g101 = grad64(self.p(ba + 1), fx - 1.0, fy, fz - 1.0);
+        let g011 = grad64(self.p(ab + 1), fx, fy - 1.0, fz - 1.0);
+        let g111 = grad64(self.p(bb + 1), fx - 1.0, fy - 1.0, fz - 1.0);
+
+        let x00 = g000 + u * (g100 - g000);
+        let x10 = g010 + u * (g110 - g010);
+        let x01 = g001 + u * (g101 - g001);
+        let x11 = g011 + u * (g111 - g011);
+
+        let y0 = x00 + v * (x10 - x00);
+        let y1 = x01 + v * (x11 - x01);
+
+        y0 + w * (y1 - y0)
+    }
 }
 
 /// Static JSON parameters for Minecraft 26.4.1 `NormalNoise`.

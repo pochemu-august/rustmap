@@ -9,7 +9,7 @@ import java.util.Optional;
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 9;
+    int EXPECTED_ABI_VERSION = 10;
 
     /** Overlay flag bit 0: render explored real chunks on top of the biome seed map. */
     int OVERLAY_REAL_CHUNKS = 1 << 0;
@@ -75,6 +75,12 @@ public interface NativeBridge extends AutoCloseable {
             int enabledMask,
             int maxRadiusBlocks
     );
+
+    /**
+     * Estimates the Overworld world spawn point {@code [blockX, blockZ]} from the active seed
+     * using the {@code cubiomes} fitness + dry-land algorithm.
+     */
+    Optional<int[]> estimateWorldSpawn();
 
     /**
      * Finds the nearest block matching {@code biomeName} (e.g. {@code "cherry_grove"}) within
