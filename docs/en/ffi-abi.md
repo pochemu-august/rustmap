@@ -1,18 +1,24 @@
-# C-ABI v9 & Java FFM Contract
+# C-ABI v11 & Java FFM Contract
 
-> **Languages:** English | [Русский](../ru/ffi-abi.md)
+> **Languages:** **English** | [Русский](../ru/ffi-abi.md)
 
-`rustmap_native` exports a flat, panic-safe C-ABI (`rm_abi_version() == 9`) consumed directly via Java 25+ `java.lang.foreign` (`FfmNativeBridge`, library cached in `Arena.global()`).
+`rustmap_native` (`rust-core/map-ffi`) exports a flat, panic-safe (`catch_unwind`) C-ABI (`rm_abi_version() == 11`) consumed directly by Java 25+ `java.lang.foreign` (`FfmNativeBridge`) without JNI or `--enable-native-access=ALL-UNNAMED`.
+
+## Struct Layouts (`#[repr(C)]`)
+
+- **`RmPlayerInfo` (`56` bytes, 4-byte aligned):** `block_x`, `block_y`, `block_z`, `chunk_x`, `chunk_z`, `region_x`, `region_z`, `section_y`, `facing`, `dimension`, `flags`, `update_count`, `yaw`, `pitch`.
+- **`RmStructurePin` (`12` bytes, 4-byte aligned):** `block_x: i32`, `block_z: i32`, `kind: u32` — packs `(start_y_u16 << 16) | (variant_flags_u8 << 8) | kind_u8`.
+- **`RmCacheStats` (`48` bytes, 8-byte aligned):** `cached_chunks: u32`, `cached_tiles: u32`, `tile_hits: u64`, `tile_misses: u64`, `tile_evictions: u64`, `chunk_evictions: u64`, `pending_tiles: u32`, `pending_structures: u32`.
 
 ## Exported Symbols
 
-- **Lifecycle & Diagnostics:** `rm_abi_version`, `rm_live_objects`, `rm_context_new`, `rm_context_free`, `rm_context_describe`, `rm_bytes_ptr`, `rm_bytes_len`, `rm_bytes_free`.
-- **World & Player:** `rm_dimension_from_key`, `rm_player_update`, `rm_set_world_seed`, `rm_sample_biome_name`, `rm_find_nearest_biome`.
-- **2D Atlas & Overlays:** `rm_render_2d_map` (non-blocking, parallel compositing with `overlay_flags`: explored chunks, 16×16 chunk grid + 512×512 region borders, Overworld slime chunks), `rm_ingest_chunks`, `rm_remove_chunk`, `rm_cache_stats`, `rm_cache_clear`.
-- **Vanilla Structure Locator:** `rm_find_structures` (16 structure kinds including 128-ring Strongholds, bitmask-filtered, center-out fair quota), `rm_find_nearest_structure`.
+- **Lifecycle & Leak Diagnostics:** `rm_abi_version`, `rm_live_objects`, `rm_context_new`, `rm_context_free`, `rm_context_describe`, `rm_bytes_ptr`, `rm_bytes_len`, `rm_bytes_free`.
+- **World, Seed, Biomes & Spawn:** `rm_dimension_from_key`, `rm_player_update`, `rm_set_world_seed`, `rm_sample_biome_name`, `rm_find_nearest_biome`, `rm_estimate_spawn`.
+- **2D Atlas & Overlays:** `rm_render_2d_map` (non-blocking scanline-cached `rayon` compositor writing directly into Java's direct `NativeImage` buffer; supports `RM_OVERLAY_REAL_CHUNKS`, `RM_OVERLAY_CHUNK_GRID`, `RM_OVERLAY_SLIME_CHUNKS`), `rm_ingest_chunks`, `rm_remove_chunk`, `rm_cache_stats`, `rm_cache_clear`.
+- **26-Kind Structure Finder:** `rm_find_structures` (zero-stall async viewport reader backed by `rustmap-struct-worker` & `rustmap-strongholds`), `rm_find_nearest_structure` (expanding ring + per-chunk spiral search).
 
-## Memory Ownership
+## Memory Ownership & Safety Invariants
 
-- Every `RmContext*` from `rm_context_new` is paired with `rm_context_free`.
-- Every `RmBytes*` from `rm_context_describe` / `rm_sample_biome_name` is paired with `rm_bytes_free`.
-- `rm_live_objects()` tracks all live FFI allocations and is asserted to return to baseline in tests.
+- Every non-null `RmContext*` returned by `rm_context_new` is paired with `rm_context_free` (which joins all background worker threads deterministically before dropping caches).
+- Every non-null `RmBytes*` returned by `rm_context_describe` or `rm_sample_biome_name` is paired with `rm_bytes_free` inside a `try / finally` block in `FfmNativeBridge.readAndFreeBytes`.
+- `rm_live_objects()` tracks every live heap handle across the FFI boundary and is asserted to return to `0` / baseline in both Rust (`ffi_leaks.rs`) and Java (`FfmNativeBridgeTest`).

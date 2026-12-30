@@ -118,10 +118,9 @@ public final class RustMapClient implements ClientModInitializer {
             syncWorldSessionIfNeeded(client);
             trackPlayerDeaths(player, level);
 
-            boolean mapOpen = client.gui.screen() instanceof WorldMapScreen;
-            // Feed restored chunks from disk faster when map is open.
+            // Steady tick budget avoids FFI & GPU upload spikes while panning the map.
             if (CONFIG.enableDiskCache) {
-                List<byte[]> restored = this.diskStorage.drainLoadedChunks(mapOpen ? 48 : 16);
+                List<byte[]> restored = this.diskStorage.drainLoadedChunks(16);
                 for (byte[] chunkBatch : restored) {
                     try {
                         this.bridge.ingestChunks(chunkBatch);
@@ -133,9 +132,6 @@ public final class RustMapClient implements ClientModInitializer {
 
             int playerChunkX = ((int) Math.floor(player.getX())) >> 4;
             int playerChunkZ = ((int) Math.floor(player.getZ())) >> 4;
-            int budget = mapOpen
-                    ? Math.min(16, CONFIG.chunkExtractionBudget * 2)
-                    : CONFIG.chunkExtractionBudget;
             try {
                 this.chunkExtractor.tick(
                         client,
@@ -144,7 +140,7 @@ public final class RustMapClient implements ClientModInitializer {
                         CONFIG.enableDiskCache ? this.diskStorage : null,
                         playerChunkX,
                         playerChunkZ,
-                        budget
+                        CONFIG.chunkExtractionBudget
                 );
             } catch (NativeBridgeException e) {
                 LOGGER.warn("Background chunk extraction tick failed", e);

@@ -24,9 +24,9 @@ pub use seed::{WorldSeed, splitmix64};
 pub use structures::{
     ALL_STRUCTURES_MASK, SURFACE_Y_NONE, StructureCache, StructureKind, StructurePin,
     find_nearest_biome, find_nearest_structure, find_structures_cached, find_structures_in_bounds,
-    is_slime_chunk,
+    find_structures_viewport_async, is_slime_chunk,
 };
 pub use tiles::{
     DEFAULT_MAX_CACHED_TILES, MAX_ZOOM_LEVEL, MapTile, TILE_SIZE, TileCache, TileKey,
-    generate_tile, sample_tiles_with_fallback, select_zoom_level,
+    TileRowCursor, generate_tile, sample_tiles_with_fallback, select_zoom_level,
 };

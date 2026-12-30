@@ -1,1 +1,1 @@
-doc-valid-idents = ["RustMap3D", "SplitMix64", "OpenGL", "OpenJDK", ".."]
+doc-valid-idents = ["RustMap", "SplitMix64", "OpenGL", "OpenJDK", ".."]

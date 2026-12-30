@@ -72,7 +72,7 @@ public final class WorldMapScreen extends Screen {
                     | StructurePin.bit(StructurePin.NETHER_FORTRESS)
                     | StructurePin.bit(StructurePin.BASTION_REMNANT)
                     | StructurePin.bit(StructurePin.END_CITY_SHIP);
-    private static final long STRUCTURE_QUERY_MIN_INTERVAL_NANOS = 120_000_000L;
+    private static final long STRUCTURE_QUERY_MIN_INTERVAL_NANOS = 75_000_000L;
 
     // Unified Obsidian Dark Design Tokens
     private static final int COL_PANEL_BG = 0xEE0B0D12;
@@ -216,7 +216,7 @@ public final class WorldMapScreen extends Screen {
     private int ctxWorldY = StructurePin.SURFACE_Y_NONE;
     private int ctxWorldZ;
 
-    // Padded structure viewport cache with query throttling
+    // Padded non-blocking structure viewport cache + per-quart cursor/spawn caches
     private List<StructurePin> cachedStructures = List.of();
     private int lastStructDim = Integer.MIN_VALUE;
     private int lastStructMask = Integer.MIN_VALUE;
@@ -225,6 +225,23 @@ public final class WorldMapScreen extends Screen {
     private int lastStructMinZ = Integer.MIN_VALUE;
     private int lastStructMaxZ = Integer.MIN_VALUE;
     private long lastStructQueryNanos;
+    private boolean hadPendingStructures;
+
+    private int cachedCursorDim = Integer.MIN_VALUE;
+    private int cachedCursorQx = Integer.MIN_VALUE;
+    private int cachedCursorQz = Integer.MIN_VALUE;
+    private Optional<String> cachedCursorBiome = Optional.empty();
+
+    private boolean spawnEstQueried;
+    private Optional<int[]> cachedSpawnEst = Optional.empty();
+
+    private PlayerInfo cachedPlayerInfo;
+    private int lastPlayerDim = Integer.MIN_VALUE;
+    private double lastPlayerX = Double.NaN;
+    private double lastPlayerY = Double.NaN;
+    private double lastPlayerZ = Double.NaN;
+    private float lastPlayerYaw = Float.NaN;
+    private float lastPlayerPitch = Float.NaN;
 
     private record HoveredMarker(String title, int x, int y, boolean hasY, int z, int accentColor) {
         static HoveredMarker surface(String title, int x, int z, int accentColor) {
@@ -397,7 +414,25 @@ public final class WorldMapScreen extends Screen {
         double pz = player.getZ();
         float pYaw = player.getYRot();
         float pPitch = player.getXRot();
-        PlayerInfo playerInfo = this.bridge.updatePlayer(px, py, pz, pYaw, pPitch, dimId);
+        PlayerInfo playerInfo;
+        if (this.cachedPlayerInfo != null
+                && dimId == this.lastPlayerDim
+                && Double.compare(px, this.lastPlayerX) == 0
+                && Double.compare(py, this.lastPlayerY) == 0
+                && Double.compare(pz, this.lastPlayerZ) == 0
+                && Float.compare(pYaw, this.lastPlayerYaw) == 0
+                && Float.compare(pPitch, this.lastPlayerPitch) == 0) {
+            playerInfo = this.cachedPlayerInfo;
+        } else {
+            playerInfo = this.bridge.updatePlayer(px, py, pz, pYaw, pPitch, dimId);
+            this.cachedPlayerInfo = playerInfo;
+            this.lastPlayerDim = dimId;
+            this.lastPlayerX = px;
+            this.lastPlayerY = py;
+            this.lastPlayerZ = pz;
+            this.lastPlayerYaw = pYaw;
+            this.lastPlayerPitch = pPitch;
+        }
 
         int overlayFlags = 0;
         if (this.config.showRealChunks) {
@@ -411,8 +446,9 @@ public final class WorldMapScreen extends Screen {
         }
 
         // 1. Render 2D map + explored chunks + chunk grid + slime chunks + vector player arrow.
+        CacheStats frameStats = null;
         try {
-            this.map2dRenderer.render2d(
+            frameStats = this.map2dRenderer.render2d(
                     guiGraphics,
                     this.bridge,
                     this.camera,
@@ -431,6 +467,9 @@ public final class WorldMapScreen extends Screen {
                 this.lastRenderErrorKey = errKey;
                 LOGGER.error("RustMap 2D atlas render failed", t);
             }
+        }
+        if (frameStats == null) {
+            frameStats = this.bridge.cacheStats();
         }
 
         int mouseX = guiGraphics.mouseX();
@@ -455,7 +494,8 @@ public final class WorldMapScreen extends Screen {
                 effectiveMask = this.config.structureMask & RARE_STRUCTURES_MASK;
             }
             if (effectiveMask != 0) {
-                hovered = renderStructureIcons(guiGraphics, dimId, effectiveMask, now, mouseX, mouseY, pointerOverUi);
+                hovered = renderStructureIcons(
+                        guiGraphics, dimId, effectiveMask, frameStats, now, mouseX, mouseY, pointerOverUi);
             }
         }
         if (this.foundBiomeName != null && this.foundBiomeDim == dimId) {
@@ -482,16 +522,25 @@ public final class WorldMapScreen extends Screen {
         }
 
         // 3. Render unified Obsidian Dark toolbar & 3-tab drawer.
-        renderTopToolbar(guiGraphics, dimKey, playerInfo, mouseX, mouseY);
+        renderTopToolbar(guiGraphics, dimKey, playerInfo, frameStats, mouseX, mouseY);
         if (this.drawerOpen) {
             renderSideDrawer(guiGraphics, dimId, dimKey, mouseX, mouseY);
         }
 
-        // 4. Bottom-left cursor coordinates + biome pill & hover tooltips.
+        // 4. Bottom-left cursor coordinates + quart-cached biome pill & hover tooltips.
         int cursorBlockX = this.camera.screenToBlockX(mouseX, this.width);
         int cursorBlockZ = this.camera.screenToBlockZ(mouseY, this.height);
-        Optional<String> cursorBiome = this.bridge.sampleBiomeName(dimId, cursorBlockX, cursorBlockZ);
-        renderBottomCursorPill(guiGraphics, cursorBlockX, cursorBlockZ, cursorBiome);
+        int cursorQx = cursorBlockX >> 2;
+        int cursorQz = cursorBlockZ >> 2;
+        if (dimId != this.cachedCursorDim
+                || cursorQx != this.cachedCursorQx
+                || cursorQz != this.cachedCursorQz) {
+            this.cachedCursorDim = dimId;
+            this.cachedCursorQx = cursorQx;
+            this.cachedCursorQz = cursorQz;
+            this.cachedCursorBiome = this.bridge.sampleBiomeName(dimId, cursorBlockX, cursorBlockZ);
+        }
+        renderBottomCursorPill(guiGraphics, cursorBlockX, cursorBlockZ, this.cachedCursorBiome);
 
         if (hovered != null && !this.ctxMenuOpen && !pointerOverUi) {
             renderMarkerTooltip(guiGraphics, hovered, px, pz, mouseX, mouseY);
@@ -524,6 +573,7 @@ public final class WorldMapScreen extends Screen {
             GuiGraphicsExtractor guiGraphics,
             int dimId,
             int effectiveMask,
+            CacheStats stats,
             long nowNanos,
             int mouseX,
             int mouseY,
@@ -539,19 +589,27 @@ public final class WorldMapScreen extends Screen {
                 || viewMaxX > this.lastStructMaxX
                 || viewMinZ < this.lastStructMinZ
                 || viewMaxZ > this.lastStructMaxZ;
+        boolean backgroundActive = stats.pendingStructures() > 0;
+        boolean backgroundJustFinished = this.hadPendingStructures && !backgroundActive;
+        boolean throttleElapsed =
+                nowNanos - this.lastStructQueryNanos >= STRUCTURE_QUERY_MIN_INTERVAL_NANOS;
 
         if (filterChanged
-                || (viewportOutOfCache
-                        && nowNanos - this.lastStructQueryNanos >= STRUCTURE_QUERY_MIN_INTERVAL_NANOS)) {
-            int padX = Math.max(256, Math.min(2048, (int) ((viewMaxX - viewMinX) * 0.25)));
-            int padZ = Math.max(256, Math.min(2048, (int) ((viewMaxZ - viewMinZ) * 0.25)));
-            this.lastStructDim = dimId;
-            this.lastStructMask = effectiveMask;
-            this.lastStructMinX = viewMinX - padX;
-            this.lastStructMaxX = viewMaxX + padX;
-            this.lastStructMinZ = viewMinZ - padZ;
-            this.lastStructMaxZ = viewMaxZ + padZ;
+                || backgroundJustFinished
+                || ((viewportOutOfCache || backgroundActive) && throttleElapsed)) {
+            if (filterChanged || viewportOutOfCache) {
+                int padX = Math.max(512, Math.min(4096, (int) ((viewMaxX - viewMinX) * 0.45)));
+                int padZ = Math.max(512, Math.min(4096, (int) ((viewMaxZ - viewMinZ) * 0.45)));
+                this.lastStructDim = dimId;
+                this.lastStructMask = effectiveMask;
+                this.lastStructMinX = viewMinX - padX;
+                this.lastStructMaxX = viewMaxX + padX;
+                this.lastStructMinZ = viewMinZ - padZ;
+                this.lastStructMaxZ = viewMaxZ + padZ;
+            }
             this.lastStructQueryNanos = nowNanos;
+            // Non-blocking (< 0.05 ms): returns already-cached pins immediately and queues any
+            // missing regions on Rust's background rayon structure worker.
             this.cachedStructures = this.bridge.findStructures(
                     dimId,
                     this.lastStructMinX,
@@ -561,6 +619,9 @@ public final class WorldMapScreen extends Screen {
                     effectiveMask,
                     this.config.maxStructurePins
             );
+            this.hadPendingStructures = this.bridge.cacheStats().pendingStructures() > 0;
+        } else {
+            this.hadPendingStructures = backgroundActive;
         }
 
         double bpp = this.camera.blocksPerPixel();
@@ -658,12 +719,15 @@ public final class WorldMapScreen extends Screen {
             spawnX = pos.getX();
             spawnZ = pos.getZ();
         } else if (dimKey.endsWith("overworld")) {
-            Optional<int[]> est = this.bridge.estimateWorldSpawn();
-            if (est.isEmpty()) {
+            if (!this.spawnEstQueried) {
+                this.spawnEstQueried = true;
+                this.cachedSpawnEst = this.bridge.estimateWorldSpawn();
+            }
+            if (this.cachedSpawnEst.isEmpty()) {
                 return null;
             }
-            spawnX = est.get()[0];
-            spawnZ = est.get()[1];
+            spawnX = this.cachedSpawnEst.get()[0];
+            spawnZ = this.cachedSpawnEst.get()[1];
         } else {
             return null;
         }
@@ -783,6 +847,7 @@ public final class WorldMapScreen extends Screen {
             GuiGraphicsExtractor guiGraphics,
             String dimKey,
             PlayerInfo info,
+            CacheStats stats,
             int mouseX,
             int mouseY
     ) {
@@ -833,7 +898,6 @@ public final class WorldMapScreen extends Screen {
 
         this.infoPillW = 0;
         if (this.config.showDetails) {
-            CacheStats stats = this.bridge.cacheStats();
             int pending = this.extractor.pendingCount();
             String seedPart = this.activeSeed.isPresent()
                     ? ("  •  " + Component.translatable("screen.rustmap.seed_label").getString()
@@ -1304,12 +1368,12 @@ public final class WorldMapScreen extends Screen {
 
         // 8 Item icons
         int iconY = y + 83;
-        for (int i = 0; i < Waypoint.PRESET_ICONS.length; i++) {
+        for (int i = 0; i < Waypoint.PRESET_ICON_COUNT; i++) {
             int ix = x + 12 + i * 27;
             boolean sel = this.wpDialogIconIdx == i;
             drawGlassBox(guiGraphics, ix - 1, iconY - 1, 20, 20,
                     sel ? COL_BTN_ACTIVE : COL_BTN_BG, sel ? COL_ACCENT : COL_BORDER);
-            drawScaledItem(guiGraphics, Waypoint.PRESET_ICONS[i], ix + 3, iconY + 3, 0.75f);
+            drawScaledItem(guiGraphics, Waypoint.presetIcon(i), ix + 3, iconY + 3, 0.75f);
         }
 
         // Save / Cancel buttons
@@ -1735,7 +1799,7 @@ public final class WorldMapScreen extends Screen {
         }
 
         int iconY = y + 83;
-        for (int i = 0; i < Waypoint.PRESET_ICONS.length; i++) {
+        for (int i = 0; i < Waypoint.PRESET_ICON_COUNT; i++) {
             int ix = x + 12 + i * 27;
             if (isInside(mx, my, ix - 1, iconY - 1, 20, 20)) {
                 playClickSound();

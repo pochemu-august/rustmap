@@ -61,9 +61,10 @@ public final class Map2dRenderer implements AutoCloseable {
 
     /**
      * Renders the infinite 2D biome atlas + optional real-chunk overlay + rotated vector player
-     * arrow and blits it across {@code (0, 0, guiWidth, guiHeight)}.
+     * arrow, blits it across {@code (0, 0, guiWidth, guiHeight)}, and returns the latest native
+     * {@link CacheStats} snapshot for this frame.
      */
-    public void render2d(
+    public CacheStats render2d(
             GuiGraphicsExtractor guiGraphics,
             NativeBridge bridge,
             Map2dCamera camera,
@@ -144,6 +145,7 @@ public final class Map2dRenderer implements AutoCloseable {
             this.lastPlayerYaw = playerYawDeg;
             this.lastCachedChunks = postStats.cachedChunks();
             this.lastCachedTiles = postStats.cachedTiles();
+            stats = postStats;
         }
 
         // NOTE: GuiGraphicsExtractor.blit parameter order is (x0, y0, x1, y1, u0, u1, v0, v1).
@@ -159,6 +161,7 @@ public final class Map2dRenderer implements AutoCloseable {
                 0.0f,
                 1.0f
         );
+        return stats;
     }
 
     /**

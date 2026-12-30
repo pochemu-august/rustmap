@@ -297,14 +297,14 @@ public final class WorldMapDiskStorage {
                 return result;
             }
             int count = in.readInt();
-            if (count < 0 || count > 2048) {
+            if (count < 0 || count > 1024) {
                 return result;
             }
             for (int i = 0; i < count; i++) {
                 int cx = in.readInt();
                 int cz = in.readInt();
                 int len = in.readInt();
-                if (len <= 0 || len > 512 * 1024) {
+                if (len <= 0 || len > 64 * 1024) {
                     break;
                 }
                 byte[] payload = in.readNBytes(len);
@@ -326,18 +326,28 @@ public final class WorldMapDiskStorage {
         }
         List<DeathPoint> list = new ArrayList<>();
         try {
+            if (Files.size(file) > 1024 * 1024) {
+                return List.of();
+            }
             for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                if (list.size() >= 64) {
+                    break;
+                }
                 String[] parts = line.split(";");
-                if (parts.length == 4) {
-                    list.add(new DeathPoint(
-                            parts[0],
-                            Integer.parseInt(parts[1]),
-                            Integer.parseInt(parts[2]),
-                            Integer.parseInt(parts[3])
-                    ));
+                if (parts.length == 4 && !parts[0].isBlank()) {
+                    try {
+                        list.add(new DeathPoint(
+                                parts[0],
+                                Integer.parseInt(parts[1].trim()),
+                                Integer.parseInt(parts[2].trim()),
+                                Integer.parseInt(parts[3].trim())
+                        ));
+                    } catch (NumberFormatException ignored) {
+                        // Skip malformed line without losing remaining valid entries.
+                    }
                 }
             }
-        } catch (Exception e) {
+        } catch (IOException e) {
             LOGGER.debug("Failed to read death waypoints from {}", file, e);
         }
         return list;
@@ -366,23 +376,34 @@ public final class WorldMapDiskStorage {
         }
         List<Waypoint> list = new ArrayList<>();
         try {
+            if (Files.size(file) > 2 * 1024 * 1024) {
+                return List.of();
+            }
             for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                if (list.size() >= 512) {
+                    break;
+                }
                 String[] p = line.split("\t", -1);
-                if (p.length == 9) {
-                    list.add(new Waypoint(
-                            p[0],
-                            p[1],
-                            p[2],
-                            Integer.parseInt(p[3]),
-                            Integer.parseInt(p[4]),
-                            Integer.parseInt(p[5]),
-                            Integer.parseUnsignedInt(p[6], 16),
-                            Integer.parseInt(p[7]),
-                            Boolean.parseBoolean(p[8])
-                    ));
+                if (p.length == 9 && !p[0].isBlank() && !p[2].isBlank()) {
+                    try {
+                        int safeIcon = Math.max(0, Math.min(7, Integer.parseInt(p[7].trim())));
+                        list.add(new Waypoint(
+                                p[0],
+                                p[1].isBlank() ? "Waypoint" : p[1],
+                                p[2],
+                                Integer.parseInt(p[3].trim()),
+                                Integer.parseInt(p[4].trim()),
+                                Integer.parseInt(p[5].trim()),
+                                Integer.parseUnsignedInt(p[6].trim(), 16),
+                                safeIcon,
+                                Boolean.parseBoolean(p[8].trim())
+                        ));
+                    } catch (NumberFormatException ignored) {
+                        // Skip malformed line without losing remaining valid waypoints.
+                    }
                 }
             }
-        } catch (Exception e) {
+        } catch (IOException e) {
             LOGGER.debug("Failed to read waypoints from {}", file, e);
         }
         return list;
@@ -414,12 +435,13 @@ public final class WorldMapDiskStorage {
         return sanitize(dimKey.replace("minecraft:", ""));
     }
 
-    private static String sanitize(String raw) {
+    static String sanitize(String raw) {
         if (raw == null || raw.isBlank()) {
             return "default";
         }
-        StringBuilder sb = new StringBuilder(raw.length());
-        for (int i = 0; i < raw.length(); i++) {
+        int limit = Math.min(raw.length(), 96);
+        StringBuilder sb = new StringBuilder(limit);
+        for (int i = 0; i < limit; i++) {
             char c = raw.charAt(i);
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
                     || (c >= '0' && c <= '9') || c == '_' || c == '-') {
@@ -428,6 +450,14 @@ public final class WorldMapDiskStorage {
                 sb.append('_');
             }
         }
-        return sb.toString();
+        String cleaned = sb.toString();
+        String upper = cleaned.toUpperCase(java.util.Locale.ROOT);
+        if (upper.equals("CON") || upper.equals("PRN") || upper.equals("AUX") || upper.equals("NUL")
+                || (upper.length() == 4
+                        && (upper.startsWith("COM") || upper.startsWith("LPT"))
+                        && Character.isDigit(upper.charAt(3)))) {
+            return "w_" + cleaned;
+        }
+        return cleaned;
     }
 }

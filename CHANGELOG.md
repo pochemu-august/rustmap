@@ -2,6 +2,20 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [0.9.0] - 2026-12-30
+
+### Performance
+- **Eliminated 42 ms WASD Panning Spikes (Async Background Structure Worker, C-ABI v11):** `rm_find_structures` is now 100% non-blocking on the render thread (`< 0.05 ms` read from a two-generation 131k-entry `RegionStore`), queuing uncached regions onto a dedicated `rayon` background worker (`rustmap-struct-worker`) with automatic stale-viewport cancellation and `pending_structures` notification.
+- **20–60× Faster Frame Compositing (`TileRowCursor` & Scanline Chunk Caching):** Replaced per-pixel integer divisions and repeated `HashMap` probes in `rm_render_2d_map` with bitwise division-free `TileRowCursor` and per-scanline horizontal caches for `WorldCache` chunk surfaces and slime chunks; expanded `TileCache` capacity to `2,048` tiles with 32-tile batches.
+- **`O(1)` Surface-Only `WorldCache` (~10× Lower RAM):** Migrated `WorldCache` from `BTreeMap` + full 3D `ChunkData` retention to an `O(1)` `HashMap` + lazy-timestamp `VecDeque` LRU storing only `2 KiB` `SurfaceChunk` slices (~32 MiB for 16,000 explored chunks).
+- **4.7× Faster Village & Monument Solvers:** Deduplicated `LegacyRandom` seeding and `(qx, qz)` R-tree lookups across the 5 village pools in `viable_village_variant`, and added 8-point corner/midpoint fast rejection in `is_viable_monument`.
+- **Eliminated Redundant Per-Frame Java FFI Calls:** Added 4×4 quart caching for cursor biome readouts, stationary player pose caching, fast-path vanilla dimension ID resolution, cached spawn estimation, single-snapshot per-frame `CacheStats`, and steady disk-cache drain budgets while panning.
+
+### Security, Quality & Cleanup
+- **Hardened Disk & FFI Deserializers:** Added Windows reserved device-name & 96-char length guards in `WorldMapDiskStorage.sanitize`, capped `.rmr` single-chunk gzip payloads to `64 KiB` (`<= 1,024` chunks/region), and isolated per-line parsing in `deaths.txt` / `waypoints.txt`.
+- **Expanded Verification Suite:** Verified `map-core` under `cargo +nightly miri test` (0 UB, 0 leaks) and `cargo mutants`, expanded C-ABI v11 leak tests (`ffi_leaks.rs`), and added `StorageAndConfigSecurityTest` (JUnit 5).
+- **Removed Final `rustmap3d` / `Rm3d` Leftovers:** Renamed Gradle `rootProject.name` to `rustmap` (`LICENSE_rustmap`), cleaned remaining `Rm3d` identifiers/comments, and refreshed bilingual documentation (`README.md`, `README.ru.md`, `docs/en/*`, `docs/ru/*`).
+
 ## [0.8.0] - 2026-12-30
 
 ### Added

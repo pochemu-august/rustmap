@@ -11,7 +11,7 @@ pub mod player;
 pub mod surface;
 pub mod wire;
 
-pub use cache::{CacheStats, ChunkKey, NeighborSurfaces, ResidentChunk, UpsertOutcome, WorldCache};
+pub use cache::{CacheStats, ChunkKey, UpsertOutcome, WorldCache};
 pub use chunk::{
     ChunkData, ChunkError, ChunkSection, MAT_FLUID, MAT_VISIBLE, MAX_LIGHT_LEVEL,
     PACKED_LIGHT_BYTES, SECTION_AREA, SECTION_EDGE, SECTION_VOLUME, SectionLight, SectionVoxels,

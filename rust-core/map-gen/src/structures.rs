@@ -5,10 +5,12 @@
 #![allow(clippy::similar_names)]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
 
 use map_core::Dimension;
+use rayon::prelude::*;
 
 use crate::biome_colors::biome_name;
 use crate::climate::WorldBiomeGenerator;
@@ -23,38 +25,212 @@ use crate::cubiomes_ext::{
 };
 use crate::rng::{LegacyRandom, McRandom};
 
-/// Maximum number of region/chunk evaluations retained in [`StructureCache`].
-const MAX_CACHED_REGIONS: usize = 98_304;
+/// Maximum entries per generation in [`RegionStore`] (`2 * 65_536 = 131_072` max total entries).
+/// Rollover swaps `hot` into `cold` in `O(1)` without ever wiping warm viewport regions at once.
+const GENERATION_REGION_CAP: usize = 65_536;
+
+/// Maximum uncached region evaluations queued per non-blocking viewport refresh.
+const MAX_ASYNC_TASKS_PER_JOB: usize = 1_024;
 
 /// Sentinel value in [`StructurePin::start_y`] indicating surface height (not a fixed underground Y).
 pub const SURFACE_Y_NONE: i16 = i16::MIN;
 
+type RegionKey = (u8, u8, i32, i32);
 type SharedStrongholds = Arc<Mutex<Option<(i64, Vec<StructurePin>)>>>;
 
-/// Per-region/per-chunk cache `(dimension_id, tag, rx, rz) -> Option<StructurePin>`, background
-/// 128-stronghold ring cache, and cached world spawn estimate.
 #[derive(Debug, Default)]
-pub struct StructureCache {
-    regions: HashMap<(u8, u8, i32, i32), Option<StructurePin>>,
-    strongholds: SharedStrongholds,
-    stronghold_seed_started: Option<i64>,
-    cached_spawn: Option<(i64, (i32, i32))>,
+struct RegionStore {
+    hot: HashMap<RegionKey, Option<StructurePin>>,
+    cold: HashMap<RegionKey, Option<StructurePin>>,
 }
 
-impl StructureCache {
-    /// Creates an empty structure cache.
-    pub fn new() -> Self {
+impl RegionStore {
+    fn with_capacity(cap: usize) -> Self {
         Self {
-            regions: HashMap::with_capacity(4096),
-            strongholds: Arc::new(Mutex::new(None)),
-            stronghold_seed_started: None,
-            cached_spawn: None,
+            hot: HashMap::with_capacity(cap),
+            cold: HashMap::new(),
         }
     }
 
-    /// Clears all cached entries (must be called when the world seed changes).
+    #[inline]
+    #[allow(clippy::option_option)]
+    fn get(&self, key: &RegionKey) -> Option<Option<StructurePin>> {
+        self.hot
+            .get(key)
+            .copied()
+            .or_else(|| self.cold.get(key).copied())
+    }
+
+    #[inline]
+    fn insert(&mut self, key: RegionKey, value: Option<StructurePin>) {
+        self.cold.remove(&key);
+        if self.hot.len() >= GENERATION_REGION_CAP && !self.hot.contains_key(&key) {
+            self.cold = std::mem::replace(&mut self.hot, HashMap::with_capacity(8192));
+        }
+        self.hot.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.hot.clear();
+        self.cold.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.hot.len() + self.cold.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.hot.is_empty() && self.cold.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RegionEvalTask {
+    OverworldSpec {
+        spec_idx: u8,
+        rx: i32,
+        rz: i32,
+        approx_bx: i32,
+        approx_bz: i32,
+    },
+    NetherSpec {
+        is_fossil: bool,
+        rx: i32,
+        rz: i32,
+        approx_bx: i32,
+        approx_bz: i32,
+    },
+    ChunkFeature {
+        dimension: Dimension,
+        kind: StructureKind,
+        cx: i32,
+        cz: i32,
+    },
+    NetherComplex {
+        rx: i32,
+        rz: i32,
+        approx_bx: i32,
+        approx_bz: i32,
+    },
+    EndCity {
+        rx: i32,
+        rz: i32,
+        approx_bx: i32,
+        approx_bz: i32,
+    },
+}
+
+impl RegionEvalTask {
+    #[inline]
+    const fn approx_block_center(self) -> (i32, i32) {
+        match self {
+            Self::OverworldSpec {
+                approx_bx,
+                approx_bz,
+                ..
+            }
+            | Self::NetherSpec {
+                approx_bx,
+                approx_bz,
+                ..
+            }
+            | Self::NetherComplex {
+                approx_bx,
+                approx_bz,
+                ..
+            }
+            | Self::EndCity {
+                approx_bx,
+                approx_bz,
+                ..
+            } => (approx_bx, approx_bz),
+            Self::ChunkFeature { cx, cz, .. } => (cx * 16 + 8, cz * 16 + 8),
+        }
+    }
+}
+
+struct StructWorkerJob {
+    generation: u64,
+    biome_gen: Arc<WorldBiomeGenerator>,
+    tasks: Vec<RegionEvalTask>,
+}
+
+struct SharedStructQueue {
+    pending: Option<StructWorkerJob>,
+    shutdown: bool,
+}
+
+/// Non-blocking two-generation structure cache `(dimension_id, tag, rx, rz) -> Option<StructurePin>`
+/// backed by a dedicated `rayon` background worker, incremental 128-stronghold ring solver, and
+/// cached world spawn estimator.
+pub struct StructureCache {
+    store: Arc<RwLock<RegionStore>>,
+    strongholds: SharedStrongholds,
+    stronghold_seed_started: Option<i64>,
+    stronghold_worker: Option<JoinHandle<()>>,
+    cached_spawn: Option<(i64, (i32, i32))>,
+    generation: Arc<AtomicU64>,
+    pending_tasks: Arc<AtomicUsize>,
+    strongholds_pending: Arc<AtomicUsize>,
+    fresh_unread: Arc<AtomicBool>,
+    queue: Arc<(Mutex<SharedStructQueue>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for StructureCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StructureCache")
+            .field("cached_regions", &self.len())
+            .field("pending", &self.pending_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for StructureCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StructureCache {
+    /// Creates an empty structure cache (background worker spawns lazily on first async query).
+    pub fn new() -> Self {
+        Self {
+            store: Arc::new(RwLock::new(RegionStore::with_capacity(4096))),
+            strongholds: Arc::new(Mutex::new(None)),
+            stronghold_seed_started: None,
+            stronghold_worker: None,
+            cached_spawn: None,
+            generation: Arc::new(AtomicU64::new(1)),
+            pending_tasks: Arc::new(AtomicUsize::new(0)),
+            strongholds_pending: Arc::new(AtomicUsize::new(0)),
+            fresh_unread: Arc::new(AtomicBool::new(false)),
+            queue: Arc::new((
+                Mutex::new(SharedStructQueue {
+                    pending: None,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+
+    /// Clears all cached entries and cancels in-flight background jobs (e.g. when world seed changes).
     pub fn clear(&mut self) {
-        self.regions.clear();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.queue.0.lock() {
+            guard.pending = None;
+        }
+        self.pending_tasks.store(0, Ordering::Release);
+        self.strongholds_pending.store(0, Ordering::Release);
+        self.fresh_unread.store(false, Ordering::Release);
+        if let Some(handle) = self.stronghold_worker.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut store) = self.store.write() {
+            store.clear();
+        }
         self.stronghold_seed_started = None;
         self.cached_spawn = None;
         if let Ok(mut guard) = self.strongholds.lock() {
@@ -65,50 +241,177 @@ impl StructureCache {
     /// Returns or computes the seed-estimated Overworld spawn point `(block_x, block_z)`.
     pub fn world_spawn(&mut self, biome_gen: &WorldBiomeGenerator) -> (i32, i32) {
         let seed = biome_gen.seed();
-        if let Some((s, pos)) = self.cached_spawn {
-            if s == seed {
-                return pos;
-            }
+        if let Some((s, pos)) = self.cached_spawn
+            && s == seed
+        {
+            return pos;
         }
         let pos = estimate_world_spawn(biome_gen);
         self.cached_spawn = Some((seed, pos));
         pos
     }
 
-    /// Spawns a background thread to compute all 128 exact vanilla stronghold rings via `rayon`,
-    /// publishing each completed ring incrementally without blocking the UI thread.
+    /// Spawns a tracked background thread to compute all 128 exact vanilla stronghold rings via
+    /// `rayon`, publishing each completed ring incrementally without blocking the UI thread.
     pub fn precompute_strongholds_async(&mut self, biome_gen: &Arc<WorldBiomeGenerator>) {
         let seed = biome_gen.seed();
         if self.stronghold_seed_started == Some(seed) {
             return;
         }
+        if let Some(prev) = self.stronghold_worker.take() {
+            let _ = prev.join();
+        }
         self.stronghold_seed_started = Some(seed);
+        let job_gen = self.generation.load(Ordering::SeqCst);
+        let gen_flag = Arc::clone(&self.generation);
         let target = Arc::clone(&self.strongholds);
+        let sh_pending = Arc::clone(&self.strongholds_pending);
+        let fresh = Arc::clone(&self.fresh_unread);
         let gen_arc = Arc::clone(biome_gen);
-        let _ = thread::Builder::new()
+        sh_pending.store(1, Ordering::Release);
+
+        if let Ok(handle) = thread::Builder::new()
             .name("rustmap-strongholds".to_owned())
             .spawn(move || {
-                compute_strongholds_exact_incremental(&gen_arc, |partial| {
-                    if let Ok(mut guard) = target.lock() {
-                        *guard = Some((seed, partial.to_vec()));
+                compute_strongholds_exact_cancellable(&gen_arc, &gen_flag, job_gen, |partial| {
+                    if gen_flag.load(Ordering::SeqCst) == job_gen {
+                        if let Ok(mut guard) = target.lock() {
+                            *guard = Some((seed, partial.to_vec()));
+                        }
+                        fresh.store(true, Ordering::Release);
                     }
                 });
-            });
+                if gen_flag.load(Ordering::SeqCst) == job_gen {
+                    sh_pending.store(0, Ordering::Release);
+                    fresh.store(true, Ordering::Release);
+                }
+            })
+        {
+            self.stronghold_worker = Some(handle);
+        } else {
+            self.strongholds_pending.store(0, Ordering::Release);
+        }
     }
 
-    /// Number of cached region/chunk entries.
+    fn ensure_worker_started(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let generation = Arc::clone(&self.generation);
+        let pending_tasks = Arc::clone(&self.pending_tasks);
+        let fresh = Arc::clone(&self.fresh_unread);
+        let queue = Arc::clone(&self.queue);
+
+        let handle = thread::Builder::new()
+            .name("rustmap-struct-worker".to_owned())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let Ok(mut guard) = queue.0.lock() else {
+                            return;
+                        };
+                        while guard.pending.is_none() && !guard.shutdown {
+                            guard = match queue.1.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.shutdown {
+                            return;
+                        }
+                        guard.pending.take()
+                    };
+
+                    let Some(job) = job else {
+                        continue;
+                    };
+                    if job.generation != generation.load(Ordering::SeqCst) {
+                        continue;
+                    }
+
+                    // Evaluate in parallel batches of 96 regions so viewport pins stream in
+                    // smoothly within a few milliseconds without holding the write lock long.
+                    for chunk in job.tasks.chunks(96) {
+                        if job.generation != generation.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let evaluated: Vec<(RegionKey, Option<StructurePin>)> = chunk
+                            .par_iter()
+                            .map(|&task| evaluate_region_task(&job.biome_gen, task))
+                            .collect();
+                        if job.generation != generation.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Ok(mut w) = store.write() {
+                            for (k, v) in evaluated {
+                                w.insert(k, v);
+                            }
+                        }
+                        fresh.store(true, Ordering::Release);
+                    }
+
+                    let has_newer = queue.0.lock().is_ok_and(|g| g.pending.is_some());
+                    if !has_newer && job.generation == generation.load(Ordering::SeqCst) {
+                        pending_tasks.store(0, Ordering::Release);
+                        fresh.store(true, Ordering::Release);
+                    }
+                }
+            })
+            .expect("failed to spawn rustmap structure worker thread");
+        self.worker = Some(handle);
+    }
+
+    fn enqueue_async_tasks(
+        &mut self,
+        biome_gen: &Arc<WorldBiomeGenerator>,
+        tasks: Vec<RegionEvalTask>,
+    ) {
+        self.ensure_worker_started();
+        let current_gen = self.generation.load(Ordering::SeqCst);
+        self.pending_tasks.store(tasks.len(), Ordering::Release);
+        if let Ok(mut guard) = self.queue.0.lock() {
+            guard.pending = Some(StructWorkerJob {
+                generation: current_gen,
+                biome_gen: Arc::clone(biome_gen),
+                tasks,
+            });
+            self.queue.1.notify_one();
+        }
+    }
+
+    /// Number of background structure tasks/rings currently pending OR unread fresh completions.
+    /// Non-zero signals the UI to re-poll `rm_find_structures` (`< 0.05 ms` read) on the next frame.
+    pub fn pending_count(&self) -> usize {
+        self.pending_tasks.load(Ordering::Acquire)
+            + self.strongholds_pending.load(Ordering::Acquire)
+            + usize::from(self.fresh_unread.load(Ordering::Acquire))
+    }
+
+    /// Number of cached region/chunk entries across both generations.
     pub fn len(&self) -> usize {
-        self.regions.len()
+        self.store.read().map_or(0, |s| s.len())
     }
 
     /// Returns true if no region/chunk entries are cached.
     pub fn is_empty(&self) -> bool {
-        self.regions.is_empty()
+        self.store.read().is_ok_and(|s| s.is_empty())
     }
+}
 
-    fn ensure_capacity(&mut self, incoming: usize) {
-        if self.regions.len().saturating_add(incoming) > MAX_CACHED_REGIONS {
-            self.regions.clear();
+impl Drop for StructureCache {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.queue.0.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            self.queue.1.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stronghold_worker.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -611,6 +914,331 @@ pub fn find_structures_cached(
     out
 }
 
+/// Zero-stall asynchronous viewport structure query for interactive rendering (`rm_find_structures`).
+///
+/// Immediately returns all already-cached structure pins inside `[min_block_x..=max_block_x,
+/// min_block_z..=max_block_z]` (`< 0.05 ms` on the render thread) and queues any uncached regions
+/// onto the background `rayon` worker (`rustmap-struct-worker`), superseding stale pan requests.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn find_structures_viewport_async(
+    cache: &mut StructureCache,
+    biome_gen: &Arc<WorldBiomeGenerator>,
+    dimension: Dimension,
+    min_block_x: i32,
+    max_block_x: i32,
+    min_block_z: i32,
+    max_block_z: i32,
+    enabled_mask: u32,
+    max_results: usize,
+) -> Vec<StructurePin> {
+    if max_results == 0
+        || enabled_mask == 0
+        || min_block_x > max_block_x
+        || min_block_z > max_block_z
+    {
+        return Vec::new();
+    }
+
+    if dimension == Dimension::Overworld && (enabled_mask & StructureKind::Stronghold.bit()) != 0 {
+        cache.precompute_strongholds_async(biome_gen);
+    }
+
+    let min_cx = min_block_x >> 4;
+    let max_cx = max_block_x >> 4;
+    let min_cz = min_block_z >> 4;
+    let max_cz = max_block_z >> 4;
+    let center_bx = (i64::from(min_block_x) + i64::from(max_block_x)) / 2;
+    let center_bz = (i64::from(min_block_z) + i64::from(max_block_z)) / 2;
+
+    let mut out = Vec::with_capacity(max_results.min(512));
+    let mut missing: Vec<RegionEvalTask> = Vec::new();
+
+    if dimension == Dimension::Overworld && (enabled_mask & StructureKind::Stronghold.bit()) != 0 {
+        collect_strongholds_in_bounds(
+            cache,
+            biome_gen,
+            min_block_x,
+            max_block_x,
+            min_block_z,
+            max_block_z,
+            max_results.saturating_sub(out.len()),
+            &mut out,
+        );
+    }
+
+    if let Ok(store) = cache.store.read() {
+        match dimension {
+            Dimension::Overworld => {
+                let active_specs: Vec<(usize, PlacementSpec)> = OVERWORLD_SPECS
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, s)| (enabled_mask & s.kind.bit()) != 0)
+                    .collect();
+                let active_chunks: Vec<StructureKind> = OVERWORLD_CHUNK_KINDS
+                    .iter()
+                    .copied()
+                    .filter(|k| (enabled_mask & k.bit()) != 0)
+                    .collect();
+                let total_active = active_specs.len() + active_chunks.len();
+                if let Some(raw_cap) = max_results.checked_div(total_active) {
+                    let per_kind_cap = raw_cap.max(40);
+                    for (spec_idx, spec) in active_specs {
+                        let remaining = max_results.saturating_sub(out.len());
+                        let quota = per_kind_cap.min(remaining);
+                        let regions = sorted_region_grid(
+                            min_cx.div_euclid(spec.spacing),
+                            max_cx.div_euclid(spec.spacing),
+                            min_cz.div_euclid(spec.spacing),
+                            max_cz.div_euclid(spec.spacing),
+                            18,
+                        );
+                        let mut added = 0usize;
+                        for (rx, rz) in regions {
+                            let key = (0u8, spec.kind as u8, rx, rz);
+                            if let Some(pin_opt) = store.get(&key) {
+                                if added < quota
+                                    && let Some(pin) = pin_opt
+                                {
+                                    let cx = pin.block_x >> 4;
+                                    let cz = pin.block_z >> 4;
+                                    if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz
+                                    {
+                                        out.push(pin);
+                                        added += 1;
+                                    }
+                                }
+                            } else {
+                                let half = spec.spacing * 8;
+                                missing.push(RegionEvalTask::OverworldSpec {
+                                    spec_idx: u8::try_from(spec_idx).unwrap_or(0),
+                                    rx,
+                                    rz,
+                                    approx_bx: rx.saturating_mul(spec.spacing * 16) + half,
+                                    approx_bz: rz.saturating_mul(spec.spacing * 16) + half,
+                                });
+                            }
+                        }
+                    }
+
+                    for kind in active_chunks {
+                        let remaining = max_results.saturating_sub(out.len());
+                        let quota = per_kind_cap.min(remaining);
+                        let chunks = sorted_region_grid(min_cx, max_cx, min_cz, max_cz, 26);
+                        let mut added = 0usize;
+                        for (cx, cz) in chunks {
+                            let key = (0u8, kind as u8, cx, cz);
+                            if let Some(pin_opt) = store.get(&key) {
+                                if added < quota
+                                    && let Some(pin) = pin_opt
+                                {
+                                    out.push(pin);
+                                    added += 1;
+                                }
+                            } else {
+                                missing.push(RegionEvalTask::ChunkFeature {
+                                    dimension: Dimension::Overworld,
+                                    kind,
+                                    cx,
+                                    cz,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Dimension::Nether => {
+                let want_fortress = (enabled_mask & StructureKind::NetherFortress.bit()) != 0;
+                let want_bastion = (enabled_mask & StructureKind::BastionRemnant.bit()) != 0;
+                let want_portal = (enabled_mask & StructureKind::RuinedPortal.bit()) != 0;
+                let want_fossil = (enabled_mask & StructureKind::NetherFossil.bit()) != 0;
+
+                if want_fortress || want_bastion {
+                    let spec = NETHER_COMPLEX_SPEC;
+                    let regions = sorted_region_grid(
+                        min_cx.div_euclid(spec.spacing),
+                        max_cx.div_euclid(spec.spacing),
+                        min_cz.div_euclid(spec.spacing),
+                        max_cz.div_euclid(spec.spacing),
+                        18,
+                    );
+                    let quota = max_results.saturating_sub(out.len()).min(200);
+                    let mut added = 0usize;
+                    for (rx, rz) in regions {
+                        let key = (1u8, 250u8, rx, rz);
+                        if let Some(pin_opt) = store.get(&key) {
+                            if added < quota
+                                && let Some(pin) = pin_opt
+                            {
+                                let wanted = match pin.kind {
+                                    StructureKind::NetherFortress => want_fortress,
+                                    StructureKind::BastionRemnant => want_bastion,
+                                    _ => false,
+                                };
+                                let cx = pin.block_x >> 4;
+                                let cz = pin.block_z >> 4;
+                                if wanted
+                                    && cx >= min_cx
+                                    && cx <= max_cx
+                                    && cz >= min_cz
+                                    && cz <= max_cz
+                                {
+                                    out.push(pin);
+                                    added += 1;
+                                }
+                            }
+                        } else {
+                            let half = spec.spacing * 8;
+                            missing.push(RegionEvalTask::NetherComplex {
+                                rx,
+                                rz,
+                                approx_bx: rx.saturating_mul(spec.spacing * 16) + half,
+                                approx_bz: rz.saturating_mul(spec.spacing * 16) + half,
+                            });
+                        }
+                    }
+                }
+
+                for (want, is_fossil, spec, half_span) in [
+                    (want_portal, false, NETHER_RUINED_PORTAL_SPEC, 18),
+                    (want_fossil, true, NETHER_FOSSIL_SPEC, 22),
+                ] {
+                    if !want {
+                        continue;
+                    }
+                    let quota = max_results.saturating_sub(out.len()).min(96);
+                    let regions = sorted_region_grid(
+                        min_cx.div_euclid(spec.spacing),
+                        max_cx.div_euclid(spec.spacing),
+                        min_cz.div_euclid(spec.spacing),
+                        max_cz.div_euclid(spec.spacing),
+                        half_span,
+                    );
+                    let mut added = 0usize;
+                    for (rx, rz) in regions {
+                        let key = (1u8, spec.kind as u8, rx, rz);
+                        if let Some(pin_opt) = store.get(&key) {
+                            if added < quota
+                                && let Some(pin) = pin_opt
+                            {
+                                let cx = pin.block_x >> 4;
+                                let cz = pin.block_z >> 4;
+                                if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
+                                    out.push(pin);
+                                    added += 1;
+                                }
+                            }
+                        } else {
+                            let half = spec.spacing * 8;
+                            missing.push(RegionEvalTask::NetherSpec {
+                                is_fossil,
+                                rx,
+                                rz,
+                                approx_bx: rx.saturating_mul(spec.spacing * 16) + half,
+                                approx_bz: rz.saturating_mul(spec.spacing * 16) + half,
+                            });
+                        }
+                    }
+                }
+            }
+            Dimension::End => {
+                let want_city = (enabled_mask & StructureKind::EndCity.bit()) != 0;
+                let want_ship = (enabled_mask & StructureKind::EndCityShip.bit()) != 0;
+                let want_gateway = (enabled_mask & StructureKind::EndGateway.bit()) != 0;
+
+                if want_city || want_ship {
+                    let spec = END_CITY_SPEC;
+                    let regions = sorted_region_grid(
+                        min_cx.div_euclid(spec.spacing),
+                        max_cx.div_euclid(spec.spacing),
+                        min_cz.div_euclid(spec.spacing),
+                        max_cz.div_euclid(spec.spacing),
+                        18,
+                    );
+                    let quota = max_results.saturating_sub(out.len()).min(256);
+                    let mut added = 0usize;
+                    for (rx, rz) in regions {
+                        let key = (2u8, 251u8, rx, rz);
+                        if let Some(pin_opt) = store.get(&key) {
+                            if added < quota
+                                && let Some(pin) = pin_opt
+                            {
+                                let wanted = match pin.kind {
+                                    StructureKind::EndCity => want_city,
+                                    StructureKind::EndCityShip => want_ship,
+                                    _ => false,
+                                };
+                                let cx = pin.block_x >> 4;
+                                let cz = pin.block_z >> 4;
+                                if wanted
+                                    && cx >= min_cx
+                                    && cx <= max_cx
+                                    && cz >= min_cz
+                                    && cz <= max_cz
+                                {
+                                    out.push(pin);
+                                    added += 1;
+                                }
+                            }
+                        } else {
+                            let half = spec.spacing * 8;
+                            missing.push(RegionEvalTask::EndCity {
+                                rx,
+                                rz,
+                                approx_bx: rx.saturating_mul(spec.spacing * 16) + half,
+                                approx_bz: rz.saturating_mul(spec.spacing * 16) + half,
+                            });
+                        }
+                    }
+                }
+
+                if want_gateway {
+                    let quota = max_results.saturating_sub(out.len()).min(96);
+                    let chunks = sorted_region_grid(min_cx, max_cx, min_cz, max_cz, 28);
+                    let mut added = 0usize;
+                    for (cx, cz) in chunks {
+                        let key = (2u8, StructureKind::EndGateway as u8, cx, cz);
+                        if let Some(pin_opt) = store.get(&key) {
+                            if added < quota
+                                && let Some(pin) = pin_opt
+                            {
+                                out.push(pin);
+                                added += 1;
+                            }
+                        } else {
+                            missing.push(RegionEvalTask::ChunkFeature {
+                                dimension: Dimension::End,
+                                kind: StructureKind::EndGateway,
+                                cx,
+                                cz,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        if cache.pending_tasks.load(Ordering::Acquire) == 0
+            && cache.strongholds_pending.load(Ordering::Acquire) == 0
+        {
+            cache.fresh_unread.store(false, Ordering::Release);
+        }
+    } else {
+        missing.sort_by_key(|task| {
+            let (bx, bz) = task.approx_block_center();
+            let dx = i64::from(bx) - center_bx;
+            let dz = i64::from(bz) - center_bz;
+            dx * dx + dz * dz
+        });
+        missing.truncate(MAX_ASYNC_TASKS_PER_JOB);
+        cache.enqueue_async_tasks(biome_gen, missing);
+    }
+
+    out
+}
+
 /// Searches outward in expanding rings from `(center_x, center_z)` for the nearest structure
 /// matching `enabled_mask` within `max_radius_blocks`.
 pub fn find_nearest_structure(
@@ -838,12 +1466,14 @@ fn scan_spec_center_out(
 
     for (rx, rz) in regions {
         let key = (dim_u8, kind_u8, rx, rz);
-        let pin_opt = if let Some(&cached) = cache.regions.get(&key) {
-            cached
+        let cached = cache.store.read().ok().and_then(|s| s.get(&key));
+        let pin_opt = if let Some(hit) = cached {
+            hit
         } else {
             let computed = evaluate_spec_region(biome_gen, dimension, seed, spec, rx, rz);
-            cache.ensure_capacity(1);
-            cache.regions.insert(key, computed);
+            if let Ok(mut w) = cache.store.write() {
+                w.insert(key, computed);
+            }
             computed
         };
         if let Some(pin) = pin_opt {
@@ -856,6 +1486,158 @@ fn scan_spec_center_out(
                     return;
                 }
             }
+        }
+    }
+}
+
+fn evaluate_chunk_feature(
+    biome_gen: &WorldBiomeGenerator,
+    seed: i64,
+    kind: StructureKind,
+    cx: i32,
+    cz: i32,
+) -> Option<StructurePin> {
+    match kind {
+        StructureKind::BuriedTreasure => check_buried_treasure(biome_gen, seed, cx, cz)
+            .map(|(bx, bz)| StructurePin::surface(bx, bz, StructureKind::BuriedTreasure)),
+        StructureKind::Mineshaft => {
+            check_mineshaft(biome_gen, seed, cx, cz).map(|(bx, bz, is_mesa)| StructurePin {
+                block_x: bx,
+                block_z: bz,
+                kind: StructureKind::Mineshaft,
+                variant_flags: if is_mesa { VARIANT_MESA_MINESHAFT } else { 0 },
+                start_y: SURFACE_Y_NONE,
+            })
+        }
+        StructureKind::AmethystGeode => {
+            check_amethyst_geode(seed, cx, cz).map(|(bx, y, bz)| StructurePin {
+                block_x: bx,
+                block_z: bz,
+                kind: StructureKind::AmethystGeode,
+                variant_flags: 0,
+                start_y: y,
+            })
+        }
+        StructureKind::DesertWell => check_desert_well(biome_gen, seed, cx, cz)
+            .map(|(bx, bz)| StructurePin::surface(bx, bz, StructureKind::DesertWell)),
+        StructureKind::EndGateway => check_end_gateway(biome_gen, seed, cx, cz)
+            .map(|(bx, bz)| StructurePin::surface(bx, bz, StructureKind::EndGateway)),
+        _ => None,
+    }
+}
+
+fn evaluate_end_city_region(
+    biome_gen: &WorldBiomeGenerator,
+    seed: i64,
+    rx: i32,
+    rz: i32,
+) -> Option<StructurePin> {
+    let (cx, cz) = potential_chunk(seed, rx, rz, END_CITY_SPEC);
+    let bx = cx * 16 + 8;
+    let bz = cz * 16 + 8;
+    let bname = biome_name(biome_gen.sample_block(Dimension::End, bx, bz).biome_id);
+    if !matches!(bname, "end_highlands" | "end_midlands") {
+        return None;
+    }
+    let min_y = viable_end_city_terrain(biome_gen, seed, cx, cz)?;
+    let ship = end_city_has_ship(seed, cx, cz);
+    Some(StructurePin {
+        block_x: bx,
+        block_z: bz,
+        kind: if ship {
+            StructureKind::EndCityShip
+        } else {
+            StructureKind::EndCity
+        },
+        variant_flags: if ship { VARIANT_END_SHIP } else { 0 },
+        start_y: min_y,
+    })
+}
+
+fn evaluate_nether_complex_region(
+    biome_gen: &WorldBiomeGenerator,
+    seed: i64,
+    rx: i32,
+    rz: i32,
+) -> StructurePin {
+    let (cx, cz) = potential_chunk(seed, rx, rz, NETHER_COMPLEX_SPEC);
+    let mut pick_rng = LegacyRandom::from_large_feature_seed(seed, cx, cz);
+    let is_fortress_first = pick_rng.next_int_bound(5) < 2;
+    let bx = cx * 16 + 8;
+    let bz = cz * 16 + 8;
+    if is_fortress_first {
+        StructurePin::surface(bx, bz, StructureKind::NetherFortress)
+    } else {
+        let ((qx, qz), is_treasure) = bastion_sample_quart(seed, cx, cz);
+        let bname = biome_name(biome_gen.sample_quart(Dimension::Nether, qx, qz).biome_id);
+        if bname == "basalt_deltas" {
+            StructurePin::surface(bx, bz, StructureKind::NetherFortress)
+        } else {
+            StructurePin {
+                block_x: bx,
+                block_z: bz,
+                kind: StructureKind::BastionRemnant,
+                variant_flags: if is_treasure {
+                    VARIANT_TREASURE_BASTION
+                } else {
+                    0
+                },
+                start_y: 33,
+            }
+        }
+    }
+}
+
+fn evaluate_region_task(
+    biome_gen: &WorldBiomeGenerator,
+    task: RegionEvalTask,
+) -> (RegionKey, Option<StructurePin>) {
+    let seed = biome_gen.seed();
+    match task {
+        RegionEvalTask::OverworldSpec {
+            spec_idx, rx, rz, ..
+        } => {
+            let spec = OVERWORLD_SPECS[usize::from(spec_idx)];
+            let key = (0u8, spec.kind as u8, rx, rz);
+            (
+                key,
+                evaluate_spec_region(biome_gen, Dimension::Overworld, seed, spec, rx, rz),
+            )
+        }
+        RegionEvalTask::NetherSpec {
+            is_fossil, rx, rz, ..
+        } => {
+            let spec = if is_fossil {
+                NETHER_FOSSIL_SPEC
+            } else {
+                NETHER_RUINED_PORTAL_SPEC
+            };
+            let key = (1u8, spec.kind as u8, rx, rz);
+            (
+                key,
+                evaluate_spec_region(biome_gen, Dimension::Nether, seed, spec, rx, rz),
+            )
+        }
+        RegionEvalTask::ChunkFeature {
+            dimension,
+            kind,
+            cx,
+            cz,
+        } => {
+            let dim_u8 = u8::try_from(dimension.id()).unwrap_or(0);
+            let key = (dim_u8, kind as u8, cx, cz);
+            (key, evaluate_chunk_feature(biome_gen, seed, kind, cx, cz))
+        }
+        RegionEvalTask::NetherComplex { rx, rz, .. } => {
+            let key = (1u8, 250u8, rx, rz);
+            (
+                key,
+                Some(evaluate_nether_complex_region(biome_gen, seed, rx, rz)),
+            )
+        }
+        RegionEvalTask::EndCity { rx, rz, .. } => {
+            let key = (2u8, 251u8, rx, rz);
+            (key, evaluate_end_city_region(biome_gen, seed, rx, rz))
         }
     }
 }
@@ -882,38 +1664,14 @@ fn scan_chunk_feature_center_out(
 
     for (cx, cz) in chunks {
         let key = (dim_u8, kind_u8, cx, cz);
-        let pin_opt = if let Some(&cached) = cache.regions.get(&key) {
-            cached
+        let cached = cache.store.read().ok().and_then(|s| s.get(&key));
+        let pin_opt = if let Some(hit) = cached {
+            hit
         } else {
-            let computed = match kind {
-                StructureKind::BuriedTreasure => check_buried_treasure(biome_gen, seed, cx, cz)
-                    .map(|(bx, bz)| StructurePin::surface(bx, bz, StructureKind::BuriedTreasure)),
-                StructureKind::Mineshaft => {
-                    check_mineshaft(biome_gen, seed, cx, cz).map(|(bx, bz, is_mesa)| StructurePin {
-                        block_x: bx,
-                        block_z: bz,
-                        kind: StructureKind::Mineshaft,
-                        variant_flags: if is_mesa { VARIANT_MESA_MINESHAFT } else { 0 },
-                        start_y: SURFACE_Y_NONE,
-                    })
-                }
-                StructureKind::AmethystGeode => {
-                    check_amethyst_geode(seed, cx, cz).map(|(bx, y, bz)| StructurePin {
-                        block_x: bx,
-                        block_z: bz,
-                        kind: StructureKind::AmethystGeode,
-                        variant_flags: 0,
-                        start_y: y,
-                    })
-                }
-                StructureKind::DesertWell => check_desert_well(biome_gen, seed, cx, cz)
-                    .map(|(bx, bz)| StructurePin::surface(bx, bz, StructureKind::DesertWell)),
-                StructureKind::EndGateway => check_end_gateway(biome_gen, seed, cx, cz)
-                    .map(|(bx, bz)| StructurePin::surface(bx, bz, StructureKind::EndGateway)),
-                _ => None,
-            };
-            cache.ensure_capacity(1);
-            cache.regions.insert(key, computed);
+            let computed = evaluate_chunk_feature(biome_gen, seed, kind, cx, cz);
+            if let Ok(mut w) = cache.store.write() {
+                w.insert(key, computed);
+            }
             computed
         };
 
@@ -955,35 +1713,14 @@ fn scan_end_cities_center_out(
 
     for (rx, rz) in regions {
         let key = (dim_u8, tag, rx, rz);
-        let pin_opt = if let Some(&cached) = cache.regions.get(&key) {
-            cached
+        let cached = cache.store.read().ok().and_then(|s| s.get(&key));
+        let pin_opt = if let Some(hit) = cached {
+            hit
         } else {
-            let (cx, cz) = potential_chunk(seed, rx, rz, spec);
-            let bx = cx * 16 + 8;
-            let bz = cz * 16 + 8;
-            let bname = biome_name(biome_gen.sample_block(Dimension::End, bx, bz).biome_id);
-            let computed = if matches!(bname, "end_highlands" | "end_midlands") {
-                if let Some(min_y) = viable_end_city_terrain(biome_gen, seed, cx, cz) {
-                    let ship = end_city_has_ship(seed, cx, cz);
-                    Some(StructurePin {
-                        block_x: bx,
-                        block_z: bz,
-                        kind: if ship {
-                            StructureKind::EndCityShip
-                        } else {
-                            StructureKind::EndCity
-                        },
-                        variant_flags: if ship { VARIANT_END_SHIP } else { 0 },
-                        start_y: min_y,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            cache.ensure_capacity(1);
-            cache.regions.insert(key, computed);
+            let computed = evaluate_end_city_region(biome_gen, seed, rx, rz);
+            if let Ok(mut w) = cache.store.write() {
+                w.insert(key, computed);
+            }
             computed
         };
 
@@ -1265,40 +2002,14 @@ fn scan_nether_center_out(
 
     for (rx, rz) in regions {
         let key = (dim_u8, complex_tag, rx, rz);
-        let pin_opt = if let Some(&cached) = cache.regions.get(&key) {
-            cached
+        let cached = cache.store.read().ok().and_then(|s| s.get(&key));
+        let pin_opt = if let Some(hit) = cached {
+            hit
         } else {
-            let (cx, cz) = potential_chunk(seed, rx, rz, spec);
-            let mut pick_rng = LegacyRandom::from_large_feature_seed(seed, cx, cz);
-            let is_fortress_first = pick_rng.next_int_bound(5) < 2;
-
-            let bx = cx * 16 + 8;
-            let bz = cz * 16 + 8;
-            let computed = if is_fortress_first {
-                Some(StructurePin::surface(bx, bz, StructureKind::NetherFortress))
-            } else {
-                // Exact cubiomes 1.18+: check rotated Bastion jigsaw start box; if in basalt_deltas,
-                // Bastion fails and vanilla falls back to Nether Fortress!
-                let ((qx, qz), is_treasure) = bastion_sample_quart(seed, cx, cz);
-                let bname = biome_name(biome_gen.sample_quart(Dimension::Nether, qx, qz).biome_id);
-                if bname == "basalt_deltas" {
-                    Some(StructurePin::surface(bx, bz, StructureKind::NetherFortress))
-                } else {
-                    Some(StructurePin {
-                        block_x: bx,
-                        block_z: bz,
-                        kind: StructureKind::BastionRemnant,
-                        variant_flags: if is_treasure {
-                            VARIANT_TREASURE_BASTION
-                        } else {
-                            0
-                        },
-                        start_y: 33,
-                    })
-                }
-            };
-            cache.ensure_capacity(1);
-            cache.regions.insert(key, computed);
+            let computed = Some(evaluate_nether_complex_region(biome_gen, seed, rx, rz));
+            if let Ok(mut w) = cache.store.write() {
+                w.insert(key, computed);
+            }
             computed
         };
 
@@ -1579,8 +2290,9 @@ fn is_stronghold_biased_biome(bname: &str) -> bool {
 
 /// Computes all 128 vanilla concentric-ring strongholds (`distance=32, spread=3, count=128`).
 pub fn compute_strongholds_exact(biome_gen: &WorldBiomeGenerator) -> Vec<StructurePin> {
+    let dummy_gen = AtomicU64::new(0);
     let mut final_list = Vec::new();
-    compute_strongholds_exact_incremental(biome_gen, |partial| {
+    compute_strongholds_exact_cancellable(biome_gen, &dummy_gen, 0, |partial| {
         final_list.clear();
         final_list.extend_from_slice(partial);
     });
@@ -1588,12 +2300,12 @@ pub fn compute_strongholds_exact(biome_gen: &WorldBiomeGenerator) -> Vec<Structu
 }
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn compute_strongholds_exact_incremental<F: FnMut(&[StructurePin])>(
+fn compute_strongholds_exact_cancellable<F: FnMut(&[StructurePin])>(
     biome_gen: &WorldBiomeGenerator,
+    active_gen: &AtomicU64,
+    expected_gen: u64,
     mut on_ring_done: F,
 ) {
-    use rayon::prelude::*;
-
     const COUNT: usize = 128;
     const DISTANCE: f64 = 32.0;
 
@@ -1627,6 +2339,9 @@ fn compute_strongholds_exact_incremental<F: FnMut(&[StructurePin])>(
 
     let mut list = Vec::with_capacity(COUNT);
     for batch in ring_batches {
+        if active_gen.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
         let pins: Vec<StructurePin> = batch
             .into_par_iter()
             .map(|(cx, cz, mut forked)| {
@@ -1858,5 +2573,52 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn async_viewport_query_converges_to_exact_sync_results_without_blocking() {
+        let biome_gen = Arc::new(WorldBiomeGenerator::new(123_456_789));
+        let mut cache = StructureCache::new();
+        let mask = StructureKind::Village.bit()
+            | StructureKind::PillagerOutpost.bit()
+            | StructureKind::OceanMonument.bit()
+            | StructureKind::RuinedPortal.bit();
+
+        let expected = find_structures_in_bounds(
+            &biome_gen,
+            Dimension::Overworld,
+            -3000,
+            3000,
+            -3000,
+            3000,
+            mask,
+            256,
+        );
+        assert_ne!(expected.len(), 0);
+
+        let mut async_pins = Vec::new();
+        for _ in 0..80 {
+            async_pins = find_structures_viewport_async(
+                &mut cache,
+                &biome_gen,
+                Dimension::Overworld,
+                -3000,
+                3000,
+                -3000,
+                3000,
+                mask,
+                256,
+            );
+            if cache.pending_count() == 0 && async_pins.len() == expected.len() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        assert_eq!(cache.pending_count(), 0);
+        assert_eq!(async_pins.len(), expected.len());
+        for pin in &expected {
+            assert!(async_pins.contains(pin), "missing pin {pin:?}");
+        }
     }
 }

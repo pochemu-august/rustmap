@@ -21,6 +21,9 @@ public record Waypoint(
         int iconIndex,
         boolean visible
 ) {
+    /** Number of preset Minecraft item icons available for custom waypoints. */
+    public static final int PRESET_ICON_COUNT = 8;
+
     /** Preset accent colors (ARGB) available in the waypoint creation dialog. */
     public static final int[] PRESET_COLORS = {
             0xFF5EC28B, // Emerald
@@ -33,17 +36,24 @@ public record Waypoint(
             0xFFE2E8F0  // Silver
     };
 
-    /** Preset Minecraft item icons available for custom waypoints. */
-    public static final ItemStack[] PRESET_ICONS = {
-            new ItemStack(Items.NETHER_STAR),
-            new ItemStack(Items.CAMPFIRE),
-            new ItemStack(Items.CHEST),
-            new ItemStack(Items.DIAMOND_PICKAXE),
-            new ItemStack(Items.DIAMOND_SWORD),
-            new ItemStack(Items.DIAMOND),
-            new ItemStack(Items.OBSIDIAN),
-            new ItemStack(Items.TORCH)
-    };
+    /** Lazily initialized so {@link Waypoint} can be deserialized before MC item components bind. */
+    private static final class IconHolder {
+        static final ItemStack[] ICONS = {
+                new ItemStack(Items.NETHER_STAR),
+                new ItemStack(Items.CAMPFIRE),
+                new ItemStack(Items.CHEST),
+                new ItemStack(Items.DIAMOND_PICKAXE),
+                new ItemStack(Items.DIAMOND_SWORD),
+                new ItemStack(Items.DIAMOND),
+                new ItemStack(Items.OBSIDIAN),
+                new ItemStack(Items.TORCH)
+        };
+    }
+
+    public static ItemStack presetIcon(int index) {
+        int safe = Math.max(0, Math.min(PRESET_ICON_COUNT - 1, index));
+        return IconHolder.ICONS[safe];
+    }
 
     public static Waypoint create(
             String name,
@@ -55,7 +65,7 @@ public record Waypoint(
             int iconIndex
     ) {
         String cleanName = (name == null || name.isBlank()) ? "Waypoint" : name.trim();
-        int safeIcon = Math.max(0, Math.min(PRESET_ICONS.length - 1, iconIndex));
+        int safeIcon = Math.max(0, Math.min(PRESET_ICON_COUNT - 1, iconIndex));
         return new Waypoint(
                 UUID.randomUUID().toString().substring(0, 8),
                 cleanName,
@@ -84,6 +94,6 @@ public record Waypoint(
     }
 
     public ItemStack iconStack() {
-        return PRESET_ICONS[Math.max(0, Math.min(PRESET_ICONS.length - 1, this.iconIndex))];
+        return presetIcon(this.iconIndex);
     }
 }

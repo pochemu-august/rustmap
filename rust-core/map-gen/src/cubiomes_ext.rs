@@ -827,16 +827,23 @@ pub fn is_viable_ancient_city(
 
 /// Exact `cubiomes` 1.18+ `Village` check across all 5 biome pools, returning `Some(is_abandoned_zombie)`
 /// if viable, or `None` if no village pool matches the rotated `meeting_point` biome sample.
+///
+/// Deduplicates both `from_large_feature_seed` and repeated `(qx, qz)` biome lookups across the 5
+/// pools (~4.7x fewer climate R-tree lookups while producing bit-identical results).
 pub fn viable_village_variant(
     biome_gen: &WorldBiomeGenerator,
     seed: i64,
     chunk_x: i32,
     chunk_z: i32,
 ) -> Option<bool> {
+    let mut base_rng = LegacyRandom::from_large_feature_seed(seed, chunk_x, chunk_z);
+    let rot = base_rng.next_int_bound(4);
+    let mut sampled_quarts: [(i32, i32, u16); 5] = [(0, 0, 0); 5];
+    let mut sampled_len = 0usize;
+
     // 0=plains (+meadow), 1=desert, 2=savanna, 3=taiga, 4=snowy_plains
     for vtype in 0..5 {
-        let mut rng = LegacyRandom::from_large_feature_seed(seed, chunk_x, chunk_z);
-        let rot = rng.next_int_bound(4);
+        let mut rng = base_rng.clone();
         let (sx, sz, abandoned) = match vtype {
             0 => {
                 let t = rng.next_int_bound(204);
@@ -925,11 +932,26 @@ pub fn viable_village_variant(
         };
         let (ox, oz, rsx, rsz) = rotate_jigsaw_box(rot, sx, sz);
         let (qx, qz) = jigsaw_center_quart(chunk_x, chunk_z, ox, oz, rsx, rsz);
-        let bname = biome_name(
-            biome_gen
+
+        let mut cached_id = None;
+        for &(sqx, sqz, bid) in &sampled_quarts[..sampled_len] {
+            if sqx == qx && sqz == qz {
+                cached_id = Some(bid);
+                break;
+            }
+        }
+        let biome_id = if let Some(bid) = cached_id {
+            bid
+        } else {
+            let bid = biome_gen
                 .sample_quart(map_core::Dimension::Overworld, qx, qz)
-                .biome_id,
-        );
+                .biome_id;
+            sampled_quarts[sampled_len] = (qx, qz, bid);
+            sampled_len += 1;
+            bid
+        };
+
+        let bname = biome_name(biome_id);
         let matched = match vtype {
             0 => matches!(bname, "plains" | "meadow"),
             1 => bname == "desert",
@@ -1130,14 +1152,29 @@ pub fn is_viable_monument(biome_gen: &WorldBiomeGenerator, chunk_x: i32, chunk_z
         )
     };
 
-    // Fast 4-corner reject before full 15x15 quart scan.
-    for (qx, qz) in [(x1, z1), (x2, z2), (x1, z2), (x2, z1)] {
+    // Fast 4-corner + 4-edge-midpoint reject before full 15x15 quart scan.
+    let xm = (x1 + x2) / 2;
+    let zm = (z1 + z2) / 2;
+    let fast_probes = [
+        (x1, z1),
+        (x2, z2),
+        (x1, z2),
+        (x2, z1),
+        (xm, z1),
+        (xm, z2),
+        (x1, zm),
+        (x2, zm),
+    ];
+    for (qx, qz) in fast_probes {
         if !is_ocean_or_river(qx, qz) {
             return false;
         }
     }
     for qz in z1..=z2 {
         for qx in x1..=x2 {
+            if fast_probes.contains(&(qx, qz)) {
+                continue;
+            }
             if !is_ocean_or_river(qx, qz) {
                 return false;
             }

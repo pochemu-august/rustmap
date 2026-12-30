@@ -24,10 +24,10 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Java 25+ Foreign Function &amp; Memory (FFM) implementation of {@link NativeBridge} (ABI v5).
+ * Java 25+ Foreign Function &amp; Memory (FFM) implementation of {@link NativeBridge} (ABI v11).
  *
  * <p>The native library mapping is cached in {@link Arena#global()} so {@code rayon}'s process-wide
- * worker pool is never unmapped while threads are alive, while each {@code Rm3dContext} and
+ * worker pool is never unmapped while threads are alive, while each {@code RmContext} and
  * per-instance scratch {@link Arena} are released deterministically in {@link #close()}.
  */
 public final class FfmNativeBridge implements NativeBridge {
@@ -42,7 +42,7 @@ public final class FfmNativeBridge implements NativeBridge {
     private static final ConcurrentHashMap<Path, SymbolLookup> LOADED_LIBRARIES =
             new ConcurrentHashMap<>();
 
-    /** Exact C layout of {@code Rm3dPlayerInfo} (56 bytes, 4-byte aligned, no padding). */
+    /** Exact C layout of {@code RmPlayerInfo} (56 bytes, 4-byte aligned, no padding). */
     private static final StructLayout PLAYER_INFO_LAYOUT = MemoryLayout.structLayout(
             ValueLayout.JAVA_INT.withName("block_x"),
             ValueLayout.JAVA_INT.withName("block_y"),
@@ -69,7 +69,7 @@ public final class FfmNativeBridge implements NativeBridge {
             ValueLayout.JAVA_LONG.withName("tile_evictions"),
             ValueLayout.JAVA_LONG.withName("chunk_evictions"),
             ValueLayout.JAVA_INT.withName("pending_tiles"),
-            ValueLayout.JAVA_INT.withName("reserved")
+            ValueLayout.JAVA_INT.withName("pending_structures")
     );
 
     /** Exact C layout of {@code RmStructurePin} (12 bytes, 4-byte aligned, no padding). */
@@ -105,13 +105,15 @@ public final class FfmNativeBridge implements NativeBridge {
     private static final long OFF_CS_TILE_EVICTIONS = offset(CACHE_STATS_LAYOUT, "tile_evictions");
     private static final long OFF_CS_CHUNK_EVICTIONS = offset(CACHE_STATS_LAYOUT, "chunk_evictions");
     private static final long OFF_CS_PENDING_TILES = offset(CACHE_STATS_LAYOUT, "pending_tiles");
+    private static final long OFF_CS_PENDING_STRUCTURES =
+            offset(CACHE_STATS_LAYOUT, "pending_structures");
 
     static {
         if (PLAYER_INFO_LAYOUT.byteSize() != 56L) {
-            throw new AssertionError("Rm3dPlayerInfo size mismatch: " + PLAYER_INFO_LAYOUT.byteSize());
+            throw new AssertionError("RmPlayerInfo size mismatch: " + PLAYER_INFO_LAYOUT.byteSize());
         }
         if (CACHE_STATS_LAYOUT.byteSize() != 48L) {
-            throw new AssertionError("Rm3dCacheStats size mismatch: " + CACHE_STATS_LAYOUT.byteSize());
+            throw new AssertionError("RmCacheStats size mismatch: " + CACHE_STATS_LAYOUT.byteSize());
         }
     }
 
@@ -306,7 +308,7 @@ public final class FfmNativeBridge implements NativeBridge {
 
             initCtx = invokeContextNew(fnContextNew);
             if (initCtx.equals(MemorySegment.NULL)) {
-                throw new NativeBridgeException("rm3d_context_new returned NULL");
+                throw new NativeBridgeException("rm_context_new returned NULL");
             }
 
             this.outPlayerInfo = initArena.allocate(PLAYER_INFO_LAYOUT);
@@ -341,7 +343,7 @@ public final class FfmNativeBridge implements NativeBridge {
         try {
             return (long) this.fnLiveObjects.invokeExact();
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_live_objects invocation failed", t);
+            throw new NativeBridgeException("rm_live_objects invocation failed", t);
         }
     }
 
@@ -362,7 +364,7 @@ public final class FfmNativeBridge implements NativeBridge {
         } catch (NativeBridgeException e) {
             throw e;
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_dimension_from_key invocation failed", t);
+            throw new NativeBridgeException("rm_dimension_from_key invocation failed", t);
         }
     }
 
@@ -381,10 +383,10 @@ public final class FfmNativeBridge implements NativeBridge {
             status = (int) this.fnPlayerUpdate.invokeExact(
                     this.context, x, y, z, yaw, pitch, dimensionId, this.outPlayerInfo);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_player_update invocation failed", t);
+            throw new NativeBridgeException("rm_player_update invocation failed", t);
         }
         if (status != STATUS_OK) {
-            throw statusException("rm3d_player_update", status);
+            throw statusException("rm_player_update", status);
         }
         MemorySegment s = this.outPlayerInfo;
         return new PlayerInfo(
@@ -413,10 +415,10 @@ public final class FfmNativeBridge implements NativeBridge {
             status = (int) this.fnSetWorldSeed.invokeExact(
                     this.context, (byte) (hasSeed ? 1 : 0), seed);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_set_world_seed invocation failed", t);
+            throw new NativeBridgeException("rm_set_world_seed invocation failed", t);
         }
         if (status != STATUS_OK) {
-            throw statusException("rm3d_set_world_seed", status);
+            throw statusException("rm_set_world_seed", status);
         }
     }
 
@@ -428,7 +430,7 @@ public final class FfmNativeBridge implements NativeBridge {
             handle = (MemorySegment) this.fnSampleBiomeName.invokeExact(
                     this.context, dimensionId, blockX, blockZ);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_sample_biome_name invocation failed", t);
+            throw new NativeBridgeException("rm_sample_biome_name invocation failed", t);
         }
         return readAndFreeBytes(handle);
     }
@@ -631,10 +633,10 @@ public final class FfmNativeBridge implements NativeBridge {
                     target.byteSize()
             );
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_render_2d_map invocation failed", t);
+            throw new NativeBridgeException("rm_render_2d_map invocation failed", t);
         }
         if (status != STATUS_OK) {
-            throw statusException("rm3d_render_2d_map", status);
+            throw statusException("rm_render_2d_map", status);
         }
     }
 
@@ -650,10 +652,10 @@ public final class FfmNativeBridge implements NativeBridge {
             status = (int) this.fnIngestChunks.invokeExact(
                     this.context, seg, (long) batchPacket.length, this.outU32);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_ingest_chunks invocation failed", t);
+            throw new NativeBridgeException("rm_ingest_chunks invocation failed", t);
         }
         if (status != STATUS_OK) {
-            throw statusException("rm3d_ingest_chunks", status);
+            throw statusException("rm_ingest_chunks", status);
         }
         return this.outU32.get(ValueLayout.JAVA_INT, 0L);
     }
@@ -665,10 +667,10 @@ public final class FfmNativeBridge implements NativeBridge {
         try {
             status = (int) this.fnRemoveChunk.invokeExact(this.context, dimensionId, chunkX, chunkZ);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_remove_chunk invocation failed", t);
+            throw new NativeBridgeException("rm_remove_chunk invocation failed", t);
         }
         if (status != STATUS_OK) {
-            throw statusException("rm3d_remove_chunk", status);
+            throw statusException("rm_remove_chunk", status);
         }
     }
 
@@ -679,10 +681,10 @@ public final class FfmNativeBridge implements NativeBridge {
         try {
             status = (int) this.fnCacheStats.invokeExact(this.context, this.outCacheStats);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_cache_stats invocation failed", t);
+            throw new NativeBridgeException("rm_cache_stats invocation failed", t);
         }
         if (status != STATUS_OK) {
-            throw statusException("rm3d_cache_stats", status);
+            throw statusException("rm_cache_stats", status);
         }
         MemorySegment s = this.outCacheStats;
         return new CacheStats(
@@ -692,7 +694,8 @@ public final class FfmNativeBridge implements NativeBridge {
                 s.get(ValueLayout.JAVA_LONG, OFF_CS_TILE_MISSES),
                 s.get(ValueLayout.JAVA_LONG, OFF_CS_TILE_EVICTIONS),
                 s.get(ValueLayout.JAVA_LONG, OFF_CS_CHUNK_EVICTIONS),
-                s.get(ValueLayout.JAVA_INT, OFF_CS_PENDING_TILES)
+                s.get(ValueLayout.JAVA_INT, OFF_CS_PENDING_TILES),
+                s.get(ValueLayout.JAVA_INT, OFF_CS_PENDING_STRUCTURES)
         );
     }
 
@@ -703,10 +706,10 @@ public final class FfmNativeBridge implements NativeBridge {
         try {
             status = (int) this.fnCacheClear.invokeExact(this.context);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_cache_clear invocation failed", t);
+            throw new NativeBridgeException("rm_cache_clear invocation failed", t);
         }
         if (status != STATUS_OK) {
-            throw statusException("rm3d_cache_clear", status);
+            throw statusException("rm_cache_clear", status);
         }
     }
 
@@ -717,7 +720,7 @@ public final class FfmNativeBridge implements NativeBridge {
         try {
             handle = (MemorySegment) this.fnContextDescribe.invokeExact(this.context);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_context_describe invocation failed", t);
+            throw new NativeBridgeException("rm_context_describe invocation failed", t);
         }
         return readAndFreeBytes(handle);
     }
@@ -737,7 +740,7 @@ public final class FfmNativeBridge implements NativeBridge {
             byte[] bytes = ptr.reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
             return Optional.of(new String(bytes, StandardCharsets.UTF_8));
         } catch (Throwable t) {
-            throw new NativeBridgeException("Failed to read Rm3dBytes buffer", t);
+            throw new NativeBridgeException("Failed to read RmBytes buffer", t);
         } finally {
             freeBytesQuietly(handle);
         }
@@ -756,7 +759,7 @@ public final class FfmNativeBridge implements NativeBridge {
                 this.fnContextFree.invokeExact(ctx);
             }
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_context_free invocation failed", t);
+            throw new NativeBridgeException("rm_context_free invocation failed", t);
         } finally {
             this.arena.close();
         }
@@ -766,7 +769,7 @@ public final class FfmNativeBridge implements NativeBridge {
         try {
             this.fnBytesFree.invokeExact(handle);
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_bytes_free invocation failed", t);
+            throw new NativeBridgeException("rm_bytes_free invocation failed", t);
         }
     }
 
@@ -780,7 +783,7 @@ public final class FfmNativeBridge implements NativeBridge {
         try {
             return (int) mh.invokeExact();
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_abi_version invocation failed", t);
+            throw new NativeBridgeException("rm_abi_version invocation failed", t);
         }
     }
 
@@ -788,7 +791,7 @@ public final class FfmNativeBridge implements NativeBridge {
         try {
             return (MemorySegment) mh.invokeExact();
         } catch (Throwable t) {
-            throw new NativeBridgeException("rm3d_context_new invocation failed", t);
+            throw new NativeBridgeException("rm_context_new invocation failed", t);
         }
     }
 

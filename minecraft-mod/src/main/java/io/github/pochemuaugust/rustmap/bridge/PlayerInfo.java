@@ -1,7 +1,7 @@
 package io.github.pochemuaugust.rustmap.bridge;
 
 /**
- * Validated player spatial state returned by the native Rust core ({@code Rm3dPlayerInfo}).
+ * Validated player spatial state returned by the native Rust core ({@code RmPlayerInfo}).
  *
  * @param blockX      floored block X of the player's feet
  * @param blockY      floored block Y of the player's feet

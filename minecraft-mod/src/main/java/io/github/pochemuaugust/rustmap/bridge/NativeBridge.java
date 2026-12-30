@@ -5,11 +5,11 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Java 25+ interface over the Rust 2D seed-map C-ABI v5 core ({@code map-ffi}).
+ * Java 25+ interface over the Rust 2D seed-map C-ABI v11 core ({@code map-ffi}).
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 10;
+    int EXPECTED_ABI_VERSION = 11;
 
     /** Overlay flag bit 0: render explored real chunks on top of the biome seed map. */
     int OVERLAY_REAL_CHUNKS = 1 << 0;
@@ -129,7 +129,7 @@ public interface NativeBridge extends AutoCloseable {
     /** Requests a formatted UTF-8 summary of the last {@link #updatePlayer} call from Rust. */
     Optional<String> describeContext();
 
-    /** Releases the native {@code Rm3dContext} and per-instance scratch arena. */
+    /** Releases the native {@code RmContext} and per-instance scratch arena. */
     @Override
     void close();
 }

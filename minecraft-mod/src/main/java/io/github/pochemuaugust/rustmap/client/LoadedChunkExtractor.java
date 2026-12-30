@@ -220,8 +220,15 @@ public final class LoadedChunkExtractor {
     }
 
     static int resolveDimensionId(NativeBridge bridge, String dimKey) {
-        int id = bridge.dimensionFromKey(dimKey);
-        return id >= 0 ? id : 0;
+        return switch (dimKey) {
+            case "minecraft:overworld" -> 0;
+            case "minecraft:the_nether" -> 1;
+            case "minecraft:the_end" -> 2;
+            default -> {
+                int id = bridge.dimensionFromKey(dimKey);
+                yield id >= 0 ? id : 0;
+            }
+        };
     }
 
     private void encodeLoadedChunk(

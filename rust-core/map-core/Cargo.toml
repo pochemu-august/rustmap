@@ -1,6 +1,6 @@
 [package]
 name = "map-core"
-description = "Core data structures for RustMap3D: coordinates, dimensions, player state."
+description = "Core data structures for RustMap: coordinates, dimensions, player state, surface cache."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

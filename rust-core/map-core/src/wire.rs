@@ -12,7 +12,7 @@ use crate::chunk::{
 use crate::coords::ChunkPos;
 use crate::dimension::Dimension;
 
-/// 4-byte magic header (`"RM3B"` = `RustMap3D` Batch).
+/// 4-byte magic header (`"RM3B"` = `RustMap` Binary Chunk Batch v1).
 pub const BATCH_MAGIC: [u8; 4] = *b"RM3B";
 /// Current binary wire format version.
 pub const WIRE_VERSION: u16 = 1;
