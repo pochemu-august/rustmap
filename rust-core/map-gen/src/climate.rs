@@ -7,12 +7,15 @@ use std::sync::OnceLock;
 
 use map_core::Dimension;
 
+use crate::biome_colors::biome_name;
 use crate::biome_table::{
-    BIOME_END_BARRENS, BIOME_END_HIGHLANDS, BIOME_END_MIDLANDS, BIOME_SMALL_END_ISLANDS,
-    BIOME_THE_END, NETHER_ENTRIES, OVERWORLD_ENTRIES,
+    BIOME_DEEP_DARK, BIOME_DRIPSTONE_CAVES, BIOME_END_BARRENS, BIOME_END_HIGHLANDS,
+    BIOME_END_MIDLANDS, BIOME_ICE_CAVES, BIOME_LUSH_CAVES, BIOME_SMALL_END_ISLANDS,
+    BIOME_SULFUR_CAVES, BIOME_THE_END, ClimateEntry, NETHER_ENTRIES, OVERWORLD_ENTRIES,
 };
 use crate::rng::{LegacyRandom, McRandom, XoroshiroRandom};
 use crate::rtree::ClimateRTree;
+use crate::splines::{SplineInput, overworld_depth, overworld_offset, preliminary_surface_level};
 use crate::vanilla_noise::{NormalNoise, NormalNoiseSpec, SimplexNoise, end_outer_island_height};
 
 // Exact Minecraft 26.4.1 `data/minecraft/worldgen/noise/*.json` parameters:
@@ -75,6 +78,74 @@ const SPEC_NETHER_VEG: NormalNoiseSpec = NormalNoiseSpec {
 fn overworld_rtree() -> &'static ClimateRTree {
     static TREE: OnceLock<ClimateRTree> = OnceLock::new();
     TREE.get_or_init(|| ClimateRTree::build(OVERWORLD_ENTRIES))
+}
+
+/// Full 3D Overworld climate R-tree including both `depth = 0.0` and `depth = 1.0` surface copies
+/// plus the 3 underground cave biomes (`dripstone_caves`, `lush_caves`, `deep_dark`) matching
+/// vanilla `OverworldBiomeBuilder`.
+fn overworld_3d_rtree() -> &'static ClimateRTree {
+    static TREE_3D: OnceLock<ClimateRTree> = OnceLock::new();
+    TREE_3D.get_or_init(|| {
+        let mut entries = Vec::with_capacity(OVERWORLD_ENTRIES.len() * 2 + 5);
+        entries.extend_from_slice(OVERWORLD_ENTRIES);
+        for &e in OVERWORLD_ENTRIES {
+            let mut deep = e;
+            deep.depth = [10_000, 10_000];
+            entries.push(deep);
+        }
+        // Exact vanilla Minecraft 26.4.1 OverworldBiomeBuilder.addUndergroundBiomes:
+        entries.push(ClimateEntry {
+            temp: [-10_000, 10_000],
+            humid: [-10_000, 7_000],
+            cont: [8_000, 10_000],
+            eros: [-10_000, 10_000],
+            depth: [2_000, 9_000],
+            weird: [-10_000, 10_000],
+            offset: 0,
+            biome_id: BIOME_DRIPSTONE_CAVES,
+        });
+        entries.push(ClimateEntry {
+            temp: [-10_000, 10_000],
+            humid: [7_000, 10_000],
+            cont: [-10_000, 10_000],
+            eros: [-10_000, 10_000],
+            depth: [2_000, 9_000],
+            weird: [-10_000, 10_000],
+            offset: 0,
+            biome_id: BIOME_LUSH_CAVES,
+        });
+        entries.push(ClimateEntry {
+            temp: [-10_000, 10_000],
+            humid: [-10_000, 7_000],
+            cont: [-1_900, 5_500],
+            eros: [4_500, 10_000],
+            depth: [2_000, 9_000],
+            weird: [-11_000, -8_500],
+            offset: 0,
+            biome_id: BIOME_SULFUR_CAVES,
+        });
+        entries.push(ClimateEntry {
+            temp: [-10_000, 10_000],
+            humid: [-10_000, 10_000],
+            cont: [-10_000, 10_000],
+            eros: [-10_000, -3_750],
+            depth: [11_000, 11_000],
+            weird: [-10_000, 10_000],
+            offset: 0,
+            biome_id: BIOME_DEEP_DARK,
+        });
+        entries.push(ClimateEntry {
+            temp: [-10_000, -8_000],
+            humid: [-10_000, 7_000],
+            cont: [-10_500, -1_900],
+            eros: [-10_000, 10_000],
+            depth: [2_000, 9_000],
+            weird: [5_000, 11_000],
+            offset: 0,
+            biome_id: BIOME_ICE_CAVES,
+        });
+        ClimateRTree::build(&entries)
+    })
 }
 
 fn nether_rtree() -> &'static ClimateRTree {
@@ -197,10 +268,10 @@ impl WorldBiomeGenerator {
         self.sample_quart(dimension, block_x >> 2, block_z >> 2)
     }
 
-    /// Returns Overworld `(erosion, continentalness)` at `(block_x, block_z)` for underground
-    /// `deep_dark` & Ancient City filtering.
+    /// Returns Overworld `(continents, erosion, ridges)` at `(block_x, block_z)` for spline
+    /// evaluation (`depth`, `preliminary_surface_level`).
     #[inline]
-    pub fn overworld_erosion_continentalness(&self, block_x: i32, block_z: i32) -> (f32, f32) {
+    pub fn overworld_terrain_noises(&self, block_x: i32, block_z: i32) -> (f32, f32, f32) {
         let qx = block_x >> 2;
         let qz = block_z >> 2;
         let bx = f64::from(qx << 2);
@@ -209,15 +280,73 @@ impl WorldBiomeGenerator {
         let sz = f64::from(self.ow_offset.get(bz * 0.25, bx * 0.25, 0.0) * 4.0);
         let nx = bx * 0.25 + sx;
         let nz = bz * 0.25 + sz;
-        (self.ow_eros.get(nx, 0.0, nz), self.ow_cont.get(nx, 0.0, nz))
+        (
+            self.ow_cont.get(nx, 0.0, nz),
+            self.ow_eros.get(nx, 0.0, nz),
+            self.ow_ridge.get(nx, 0.0, nz),
+        )
     }
 
-    /// Exact vanilla `OverworldBiomeBuilder.addUndergroundBiomes` predicate for `deep_dark`
-    /// (`y = -51`, `depth = 1.1`, `erosion <= -0.375` under continental land).
+    /// Evaluates exact Minecraft 26.4.1 `preliminary_surface_level` (in blocks) at `(block_x, block_z)`.
+    #[inline]
+    pub fn overworld_surface_y(&self, block_x: i32, block_z: i32) -> i32 {
+        let (cont, eros, ridge) = self.overworld_terrain_noises(block_x, block_z);
+        preliminary_surface_level(SplineInput::new(cont, eros, ridge))
+    }
+
+    /// Samples the exact 3D Overworld biome at **quart** coordinates `(qx, qy, qz)` using the
+    /// exact vanilla `depth(y) = y_gradient(y) + overworld/offset` spline.
+    #[inline]
+    pub fn sample_overworld_quart_3d(&self, qx: i32, qy: i32, qz: i32) -> BiomeSample {
+        let bx = f64::from(qx << 2);
+        let bz = f64::from(qz << 2);
+        let sx = f64::from(self.ow_offset.get(bx * 0.25, 0.0, bz * 0.25) * 4.0);
+        let sz = f64::from(self.ow_offset.get(bz * 0.25, bx * 0.25, 0.0) * 4.0);
+        let nx = bx * 0.25 + sx;
+        let nz = bz * 0.25 + sz;
+
+        let temp = self.ow_temp.get(nx, 0.0, nz);
+        let veg = self.ow_veg.get(nx, 0.0, nz);
+        let cont = self.ow_cont.get(nx, 0.0, nz);
+        let eros = self.ow_eros.get(nx, 0.0, nz);
+        let ridge = self.ow_ridge.get(nx, 0.0, nz);
+        let spline_in = SplineInput::new(cont, eros, ridge);
+        let depth = overworld_depth(spline_in, qy << 2);
+
+        let target = [
+            quantize_coord(temp),
+            quantize_coord(veg),
+            quantize_coord(cont),
+            quantize_coord(eros),
+            quantize_coord(depth),
+            quantize_coord(ridge),
+            0,
+        ];
+        let biome_id = overworld_3d_rtree().search(target);
+        #[allow(clippy::cast_possible_truncation)]
+        let relief = overworld_offset(spline_in) as f32;
+        BiomeSample { biome_id, relief }
+    }
+
+    /// Samples the exact 3D Overworld biome at **block** coordinates `(block_x, block_y, block_z)`.
+    #[inline]
+    pub fn sample_overworld_block_3d(
+        &self,
+        block_x: i32,
+        block_y: i32,
+        block_z: i32,
+    ) -> BiomeSample {
+        self.sample_overworld_quart_3d(block_x >> 2, block_y >> 2, block_z >> 2)
+    }
+
+    /// Exact vanilla 3D check for `deep_dark` at Ancient City height (`y = -51`) via exact
+    /// `overworld/depth` spline + 6D R-tree.
     #[inline]
     pub fn is_deep_dark_at(&self, block_x: i32, block_z: i32) -> bool {
-        let (eros, cont) = self.overworld_erosion_continentalness(block_x, block_z);
-        eros <= -0.375 && cont > -0.19
+        biome_name(
+            self.sample_overworld_block_3d(block_x, -51, block_z)
+                .biome_id,
+        ) == "deep_dark"
     }
 
     /// Samples an Overworld biome at **block** coordinates `(block_x, block_z)` and an explicit
@@ -268,9 +397,9 @@ impl WorldBiomeGenerator {
         ];
 
         let biome_id = overworld_rtree().search(target);
-        // Gentle elevation proxy combining continentalness, inverse erosion, and ridge peaks.
-        let pv = 1.0 - (3.0 * ridge.abs() - 2.0).abs();
-        let relief = cont * 1.15 - eros * 0.55 + pv * 0.35;
+        // Use exact vanilla terrain offset spline for clean, realistic 2D hillshading.
+        #[allow(clippy::cast_possible_truncation)]
+        let relief = (overworld_offset(SplineInput::new(cont, eros, ridge)) * 1.4) as f32;
         BiomeSample { biome_id, relief }
     }
 

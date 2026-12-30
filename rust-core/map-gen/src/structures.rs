@@ -587,19 +587,15 @@ fn structure_footprint_valid(
     bz: i32,
 ) -> bool {
     if kind == StructureKind::AncientCity {
-        // Ancient Cities need deep, wide mountain interiors (`erosion <= -0.55` at center and
-        // `<= -0.45` across a ±24-block footprint) to avoid spamming false pins on shallow ridges.
-        let (eros, cont) = biome_gen.overworld_erosion_continentalness(bx, bz);
-        if eros > -0.55 || cont <= 0.03 {
+        // Exact vanilla 3D biome check at Ancient City Y = -51 using exact overworld/depth spline.
+        if !biome_gen.is_deep_dark_at(bx, bz) {
             return false;
         }
-        for (dx, dz) in [(-24, 0), (24, 0), (0, -24), (0, 24)] {
-            let (ne, nc) = biome_gen.overworld_erosion_continentalness(bx + dx, bz + dz);
-            if ne > -0.45 || nc <= -0.11 {
-                return false;
-            }
-        }
-        return true;
+        return [(-16, 0), (16, 0), (0, -16), (0, 16)]
+            .into_iter()
+            .filter(|&(dx, dz)| biome_gen.is_deep_dark_at(bx + dx, bz + dz))
+            .count()
+            >= 3;
     }
 
     let center_sample = biome_gen.sample_block(dimension, bx, bz);
@@ -608,40 +604,34 @@ fn structure_footprint_valid(
         return false;
     }
 
-    // Footprint corner checks mirror vanilla SinglePieceStructure / OceanMonument / Mansion checks
-    // that abort generation when corners fall into rivers, oceans, or incompatible edge biomes.
+    // Footprint corner & vanilla preliminary_surface_level height checks mirror SinglePieceStructure,
+    // OceanMonument, WoodlandMansion, and JigsawStructure placement guards.
     match kind {
-        StructureKind::DesertPyramid => [
-            (-14, -14),
-            (14, -14),
-            (-14, 14),
-            (14, 14),
-            (-14, 0),
-            (14, 0),
-            (0, -14),
-            (0, 14),
-        ]
-        .into_iter()
-        .all(|(dx, dz)| {
-            biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id) == "desert"
-        }),
-        StructureKind::JungleTemple => [
-            (-12, -12),
-            (12, -12),
-            (-12, 12),
-            (12, 12),
-            (-12, 0),
-            (12, 0),
-            (0, -12),
-            (0, 12),
-        ]
-        .into_iter()
-        .all(|(dx, dz)| {
-            matches!(
-                biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
-                "jungle" | "bamboo_jungle"
-            )
-        }),
+        StructureKind::DesertPyramid => {
+            if biome_gen.overworld_surface_y(bx, bz) < 52 {
+                return false;
+            }
+            [(-10, -10), (10, -10), (-10, 10), (10, 10)]
+                .into_iter()
+                .all(|(dx, dz)| {
+                    biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id)
+                        == "desert"
+                        && biome_gen.overworld_surface_y(bx + dx, bz + dz) >= 48
+                })
+        }
+        StructureKind::JungleTemple => {
+            if biome_gen.overworld_surface_y(bx, bz) < 52 {
+                return false;
+            }
+            [(-8, -8), (8, -8), (-8, 8), (8, 8)]
+                .into_iter()
+                .all(|(dx, dz)| {
+                    matches!(
+                        biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
+                        "jungle" | "bamboo_jungle"
+                    ) && biome_gen.overworld_surface_y(bx + dx, bz + dz) >= 48
+                })
+        }
         StructureKind::SwampHut => {
             [(-4, -4), (4, -4), (-4, 4), (4, 4)]
                 .into_iter()
@@ -655,15 +645,21 @@ fn structure_footprint_valid(
             .all(|(dx, dz)| {
                 is_water_biome(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id)
             }),
-        StructureKind::WoodlandMansion => [(-16, -16), (16, -16), (-16, 16), (16, 16)]
-            .into_iter()
-            .all(|(dx, dz)| {
-                matches!(
-                    biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
-                    "dark_forest" | "pale_garden"
-                )
-            }),
+        StructureKind::WoodlandMansion => {
+            // WoodlandMansionStructure requires all 4 corners above sea level (preliminary >= 52).
+            [(-16, -16), (16, -16), (-16, 16), (16, 16)]
+                .into_iter()
+                .all(|(dx, dz)| {
+                    matches!(
+                        biome_name(biome_gen.sample_block(dimension, bx + dx, bz + dz).biome_id),
+                        "dark_forest" | "pale_garden"
+                    ) && biome_gen.overworld_surface_y(bx + dx, bz + dz) >= 52
+                })
+        }
         StructureKind::Village => {
+            if biome_gen.overworld_surface_y(bx, bz) < 52 {
+                return false;
+            }
             [(-8, -8), (8, -8), (-8, 8), (8, 8)]
                 .into_iter()
                 .all(|(dx, dz)| {
@@ -1034,9 +1030,15 @@ fn compute_strongholds_exact_incremental<F: FnMut(&[StructurePin])>(
     biome_gen: &WorldBiomeGenerator,
     mut on_ring_done: F,
 ) {
+    use rayon::prelude::*;
+
     const COUNT: usize = 128;
     const DISTANCE: f64 = 32.0;
-    let mut list = Vec::with_capacity(COUNT);
+
+    // Step 1: exact vanilla ChunkGeneratorStructureState.generateRingPositions RNG sequence.
+    // Each stronghold receives its own `rng.fork()` independent of biome search count!
+    let mut ring_batches: Vec<Vec<(i32, i32, LegacyRandom)>> = Vec::with_capacity(8);
+    let mut current_ring: Vec<(i32, i32, LegacyRandom)> = Vec::new();
     let mut rng = LegacyRandom::new(biome_gen.seed());
     let mut angle = rng.next_double() * std::f64::consts::TAU;
     let mut ring_idx = 0usize;
@@ -1048,57 +1050,63 @@ fn compute_strongholds_exact_incremental<F: FnMut(&[StructurePin])>(
             + (rng.next_double() - 0.5) * (DISTANCE * 2.5);
         let cx = (angle.cos() * dist_chunks).round() as i32;
         let cz = (angle.sin() * dist_chunks).round() as i32;
-
-        // Exact vanilla BiomeSource.findBiomeHorizontal(cx*16+8, 0, cz*16+8, 112, 1, #stronghold_biased_to, rng)
-        let qx0 = (cx * 16 + 8) >> 2;
-        let qz0 = (cz * 16 + 8) >> 2;
-        let mut found = 0i32;
-        let mut best_qx = qx0;
-        let mut best_qz = qz0;
-        for r in 0i32..=28 {
-            for dz in -r..=r {
-                let on_z_edge = dz.abs() == r;
-                for dx in -r..=r {
-                    if !on_z_edge && dx.abs() != r {
-                        continue;
-                    }
-                    let qx = qx0 + dx;
-                    let qz = qz0 + dz;
-                    let bname = biome_name(
-                        biome_gen
-                            .sample_quart(Dimension::Overworld, qx, qz)
-                            .biome_id,
-                    );
-                    if is_stronghold_biased_biome(bname) {
-                        found += 1;
-                        if rng.next_int_bound(found) == 0 {
-                            best_qx = qx;
-                            best_qz = qz;
-                        }
-                    }
-                }
-            }
-        }
-        let bx = (best_qx >> 2) * 16 + 4;
-        let bz = (best_qz >> 2) * 16 + 4;
-
-        list.push(StructurePin {
-            block_x: bx,
-            block_z: bz,
-            kind: StructureKind::Stronghold,
-        });
+        let forked = rng.fork();
+        current_ring.push((cx, cz, forked));
 
         angle += std::f64::consts::TAU / (spread as f64);
         ring_count += 1;
         if ring_count == spread || i + 1 == COUNT {
-            on_ring_done(&list);
+            ring_batches.push(std::mem::take(&mut current_ring));
             ring_idx += 1;
             ring_count = 0;
             spread += 2 * spread / (ring_idx + 1);
-            let remaining = COUNT.saturating_sub(i + 1);
-            spread = spread.min(remaining).max(1);
+            spread = spread.min(COUNT - i).max(1);
             angle += rng.next_double() * std::f64::consts::TAU;
         }
+    }
+
+    // Step 2: evaluate each ring in parallel via rayon and publish incrementally.
+    let mut list = Vec::with_capacity(COUNT);
+    for batch in ring_batches {
+        let pins: Vec<StructurePin> = batch
+            .into_par_iter()
+            .map(|(cx, cz, mut forked)| {
+                // Exact vanilla BiomeSource.findBiomeHorizontal(cx*16+8, 0, cz*16+8, 112, 1,
+                //   #stronghold_biased_to, forked, findClosest=false):
+                // With findClosest=false, startRadius = 28, scanning the full [-28..=28]^2 square
+                // in (dz, dx) order at y = 0 (qy = 0). On the first match (found == 0), vanilla
+                // short-circuits `if (best == null || rng.nextInt(found + 1) == 0)` WITHOUT calling rng!
+                let qx0 = (cx * 16 + 8) >> 2;
+                let qz0 = (cz * 16 + 8) >> 2;
+                let mut found = 0i32;
+                let mut best_qx = qx0;
+                let mut best_qz = qz0;
+                for dz in -28i32..=28 {
+                    for dx in -28i32..=28 {
+                        let qx = qx0 + dx;
+                        let qz = qz0 + dz;
+                        let bname =
+                            biome_name(biome_gen.sample_overworld_quart_3d(qx, 0, qz).biome_id);
+                        if is_stronghold_biased_biome(bname) {
+                            if found == 0 || forked.next_int_bound(found + 1) == 0 {
+                                best_qx = qx;
+                                best_qz = qz;
+                            }
+                            found += 1;
+                        }
+                    }
+                }
+                let final_cx = if found > 0 { best_qx >> 2 } else { cx };
+                let final_cz = if found > 0 { best_qz >> 2 } else { cz };
+                StructurePin {
+                    block_x: final_cx * 16 + 4,
+                    block_z: final_cz * 16 + 4,
+                    kind: StructureKind::Stronghold,
+                }
+            })
+            .collect();
+        list.extend_from_slice(&pins);
+        on_ring_done(&list);
     }
 }
 

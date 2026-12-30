@@ -88,6 +88,13 @@ pub fn biome_rgb(biome_id: u16) -> [u8; 3] {
         "end_barrens" => [124, 116, 94],
         "small_end_islands" => [48, 38, 66],
 
+        // Overworld Caves
+        "dripstone_caves" => [134, 108, 92],
+        "lush_caves" => [118, 156, 72],
+        "deep_dark" => [16, 36, 46],
+        "sulfur_caves" => [198, 186, 84],
+        "ice_caves" => [146, 206, 238],
+
         _ => [160, 40, 160],
     }
 }

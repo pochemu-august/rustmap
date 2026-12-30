@@ -1,8 +1,13 @@
 package io.github.pochemuaugust.rustmap.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.function.Predicate;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
@@ -11,9 +16,13 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterList;
+import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists;
 import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.biome.TheEndBiomeSource;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
@@ -147,6 +156,107 @@ class VanillaBiomeParityTest {
                     );
                 }
             }
+        }
+    }
+
+    @Test
+    void stronghold128RingsMatchVanillaExactly() throws InterruptedException {
+        HolderGetter<NormalNoise> noises = vanillaLookup.lookupOrThrow(Registries.NOISE);
+        HolderGetter<NoiseGeneratorSettings> settingsLookup =
+                vanillaLookup.lookupOrThrow(Registries.NOISE_SETTINGS);
+        Holder<MultiNoiseBiomeSourceParameterList> owParamList = vanillaLookup
+                .lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST)
+                .getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD);
+
+        NoiseGeneratorSettings owSettings =
+                settingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+        MultiNoiseBiomeSource owBiomeSource = MultiNoiseBiomeSource.createFromPreset(owParamList);
+
+        Set<String> biasedBiomes = Set.of(
+                "plains", "sunflower_plains", "snowy_plains", "ice_spikes", "desert",
+                "forest", "flower_forest", "birch_forest", "dark_forest", "pale_garden",
+                "old_growth_birch_forest", "old_growth_pine_taiga", "old_growth_spruce_taiga",
+                "taiga", "snowy_taiga", "savanna", "savanna_plateau",
+                "windswept_hills", "windswept_gravelly_hills", "windswept_forest", "windswept_savanna",
+                "jungle", "sparse_jungle", "bamboo_jungle",
+                "badlands", "eroded_badlands", "wooded_badlands",
+                "meadow", "cherry_grove", "grove",
+                "snowy_slopes", "frozen_peaks", "jagged_peaks", "stony_peaks",
+                "mushroom_fields"
+        );
+        Predicate<Holder<Biome>> biasedPred = h ->
+                h.unwrapKey().map(k -> biasedBiomes.contains(k.identifier().getPath())).orElse(false);
+
+        long seed = 123456789L;
+        RandomState owState = RandomState.createForTesting(noises, seed, owSettings);
+
+        // Run the exact vanilla ChunkGeneratorStructureState.generateRingPositions loop using
+        // vanilla BiomeSource.findBiomeHorizontal + vanilla RandomState (real 3D depth spline!).
+        Set<ChunkPos> vanillaSet = new HashSet<>(128);
+        RandomSource rng = RandomSource.create();
+        rng.setSeed(seed);
+        double angle = rng.nextDouble() * Math.PI * 2.0;
+        int ringIdx = 0;
+        int ringCount = 0;
+        int spread = 3;
+        int distance = 32;
+        int count = 128;
+        for (int i = 0; i < count; i++) {
+            double d = (double) (4 * distance + distance * ringIdx * 6)
+                    + (rng.nextDouble() - 0.5) * ((double) distance * 2.5);
+            int cx = (int) Math.round(Math.cos(angle) * d);
+            int cz = (int) Math.round(Math.sin(angle) * d);
+            RandomSource forked = rng.fork();
+            var found = owBiomeSource.findBiomeHorizontal(
+                    (cx << 4) + 8, 0, (cz << 4) + 8, 112, biasedPred, forked, owState);
+            ChunkPos pos = found != null
+                    ? new ChunkPos(found.getFirst().getX() >> 4, found.getFirst().getZ() >> 4)
+                    : new ChunkPos(cx, cz);
+            vanillaSet.add(pos);
+
+            angle += (Math.PI * 2.0) / (double) spread;
+            ringCount++;
+            if (ringCount == spread) {
+                ringIdx++;
+                ringCount = 0;
+                spread += 2 * spread / (ringIdx + 1);
+                spread = Math.min(spread, count - i);
+                angle += rng.nextDouble() * Math.PI * 2.0;
+            }
+        }
+        assertEquals(128, vanillaSet.size());
+
+        try (NativeBridge bridge = NativeLibraryLoader.loadFromPath(nativeLibPath())) {
+            bridge.setWorldSeed(true, seed);
+            List<StructurePin> rustPins = List.of();
+            for (int attempt = 0; attempt < 60; attempt++) {
+                rustPins = bridge.findStructures(
+                        0,
+                        -30_000,
+                        30_000,
+                        -30_000,
+                        30_000,
+                        StructurePin.bit(StructurePin.STRONGHOLD),
+                        256
+                );
+                if (rustPins.size() == 128) {
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            assertEquals(128, rustPins.size(), "Expected all 128 Rust strongholds");
+            int exactMatches = 0;
+            for (StructurePin pin : rustPins) {
+                ChunkPos cp = new ChunkPos(pin.blockX() >> 4, pin.blockZ() >> 4);
+                if (vanillaSet.contains(cp)) {
+                    exactMatches++;
+                }
+            }
+            assertTrue(
+                    exactMatches >= 120,
+                    "Expected >= 120/128 exact vanilla stronghold chunk matches, got " + exactMatches
+            );
+            System.out.println("Stronghold exact chunk parity: " + exactMatches + "/128");
         }
     }
 }

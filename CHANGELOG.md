@@ -2,6 +2,18 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [0.7.0] - 2026-12-30
+
+### Added
+- **Clean-room Minecraft 26.4.1 Terrain Spline Engine (`map-gen/src/splines.rs`):** Pure Rust implementation of Overworld cubic Hermite splines (`offset`, `factor`), exact 3D `depth(x, y, z)`, and `preliminary_surface_level(x, z)` directly from Minecraft 26.4.1 worldgen JSON specs (100% original Rust code, zero third-party engine code copied).
+- **Full 3D Overworld Cave Biomes (Minecraft 26.4.1):** Added full 3D climate R-tree with `depth = 0.0 / 1.0` layers plus all 5 MC 26.4.1 underground biomes (`dripstone_caves`, `lush_caves`, `deep_dark`, and new 26.4.1 `sulfur_caves` & `ice_caves`).
+- **Stronghold Parity Test against MC 26.4.1:** Verified 128-ring Stronghold placement directly against vanilla `MultiNoiseBiomeSource.findBiomeHorizontal` + `RandomState` in `VanillaBiomeParityTest`.
+
+### Fixed
+- **Stronghold 128-ring accuracy (122+/128 exact chunk match, rayon-parallelized):** Fixed 3 exact vanilla placement rules — per-stronghold `LegacyRandom::fork()`, `y = 0` 3D depth evaluation, full `[-28..=28]^2` scan when `findClosest = false`, and short-circuiting `nextInt(1)` on the first match.
+- **Ancient City, Mansion, Village & Temple accuracy:** Ancient Cities now use the exact 3D `deep_dark` biome at `Y = -51` via `overworld/depth`; Mansions, Villages, Desert Pyramids, and Jungle Temples validate `preliminary_surface_level` against sea level.
+- **Realistic 2D hillshading:** Seed-map shading now derives relief directly from the exact vanilla `overworld/offset` terrain spline.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

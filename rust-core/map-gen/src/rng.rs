@@ -315,6 +315,13 @@ impl LegacyRandom {
         Self { seed: s }
     }
 
+    /// Exact `net.minecraft.world.level.levelgen.LegacyRandomSource.fork()`.
+    #[inline]
+    #[must_use]
+    pub fn fork(&mut self) -> Self {
+        Self::new(self.next_i64())
+    }
+
     /// Exact `net.minecraft.world.level.levelgen.WorldgenRandom.setLargeFeatureSeed(seed, cx, cz)`.
     pub fn from_large_feature_seed(seed: i64, chunk_x: i32, chunk_z: i32) -> Self {
         let mut rng = Self::new(seed);

@@ -7,6 +7,7 @@ pub mod climate;
 pub mod rng;
 pub mod rtree;
 pub mod seed;
+pub mod splines;
 pub mod structures;
 pub mod tiles;
 pub mod vanilla_noise;

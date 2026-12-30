@@ -88,14 +88,24 @@ pub const BIOME_NAMES: &[&str] = &[
     "end_midlands",
     "small_end_islands",
     "end_barrens",
+    "dripstone_caves",
+    "lush_caves",
+    "deep_dark",
+    "sulfur_caves",
+    "ice_caves",
 ];
 
-/// Biome index constants for The End.
+/// Biome index constants for The End and Overworld underground caves.
 pub const BIOME_THE_END: u16 = 57;
 pub const BIOME_END_HIGHLANDS: u16 = 58;
 pub const BIOME_END_MIDLANDS: u16 = 59;
 pub const BIOME_SMALL_END_ISLANDS: u16 = 60;
 pub const BIOME_END_BARRENS: u16 = 61;
+pub const BIOME_DRIPSTONE_CAVES: u16 = 62;
+pub const BIOME_LUSH_CAVES: u16 = 63;
+pub const BIOME_DEEP_DARK: u16 = 64;
+pub const BIOME_SULFUR_CAVES: u16 = 65;
+pub const BIOME_ICE_CAVES: u16 = 66;
 
 /// Exact surface Overworld climate boxes (`depth` containing 0).
 pub const OVERWORLD_ENTRIES: &[ClimateEntry] = &[
