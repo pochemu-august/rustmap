@@ -2,6 +2,13 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [0.6.0] - 2026-12-30
+
+### Added
+- **Mod Settings Screen (`RustMapConfigScreen`) & Mod Menu integration:** Accessible both from Minecraft's **Mods** tab (Mod Menu) and directly from the **Settings** button in the in-game map toolbar. Persists all preferences to `config/rustmap.properties`.
+- **Flexible Configuration:** Configure structure prediction on/off, structure/biome search radius (`16k / 32k / 48k / 64k`), max structure pins (`128 / 256 / 320 / 512`), chunk extraction budget (`4 / 8 / 16` per tick), disk cache on/off, UI click sounds, and default layer/marker toggles.
+- **Structure Prediction Disclaimer:** Structure prediction is now **disabled by default**. Enabling it (in Settings or in the `Structs` tab) displays a clear warning modal explaining that coordinates are approximate seed-based predictions, not guaranteed worldgen placements.
+
 ## [0.5.3] - 2026-12-30
 
 ### Fixed

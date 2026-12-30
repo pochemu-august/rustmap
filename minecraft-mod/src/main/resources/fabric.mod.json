@@ -18,6 +18,9 @@
 	"entrypoints": {
 		"client": [
 			"io.github.pochemuaugust.rustmap.client.RustMapClient"
+		],
+		"modmenu": [
+			"io.github.pochemuaugust.rustmap.client.RustMapModMenuIntegration"
 		]
 	},
 	"depends": {

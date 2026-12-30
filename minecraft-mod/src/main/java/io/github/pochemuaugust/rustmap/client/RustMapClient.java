@@ -4,7 +4,6 @@ import com.mojang.blaze3d.platform.InputConstants;
 import io.github.pochemuaugust.rustmap.bridge.NativeBridge;
 import io.github.pochemuaugust.rustmap.bridge.NativeBridgeException;
 import io.github.pochemuaugust.rustmap.bridge.NativeLibraryLoader;
-import io.github.pochemuaugust.rustmap.bridge.StructurePin;
 import io.github.pochemuaugust.rustmap.client.render.Map2dCamera;
 import io.github.pochemuaugust.rustmap.client.render.Map2dRenderer;
 import java.util.ArrayList;
@@ -21,6 +20,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -41,6 +41,11 @@ public final class RustMapClient implements ClientModInitializer {
     public static final String MOD_ID = "rustmap";
     private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
     private static final int MAX_RECORDED_DEATHS = 12;
+    private static final RustMapConfig CONFIG = new RustMapConfig();
+
+    public static RustMapConfig config() {
+        return CONFIG;
+    }
 
     /** Recorded player death waypoint. */
     public record DeathPoint(String dimensionKey, int x, int y, int z) {
@@ -58,19 +63,13 @@ public final class RustMapClient implements ClientModInitializer {
     private NativeBridge bridge;
     private String disabledReason;
 
-    private boolean showRealChunks = true;
-    private boolean showChunkGrid = false;
-    private boolean showSlimeChunks = false;
-    private int structureMask = StructurePin.ALL_MASK;
-    private boolean showSpawn = true;
-    private boolean showDeaths = true;
-    private boolean showDetails = false;
     private OptionalLong activeSeed = OptionalLong.empty();
     private boolean seedSyncedForCurrentWorld;
     private boolean wasPlayerAlive = true;
 
     @Override
     public void onInitializeClient() {
+        CONFIG.load(FabricLoader.getInstance().getGameDir());
         KeyMapping.Category mapCategory = KeyMapping.Category.register(
                 Identifier.fromNamespaceAndPath(MOD_ID, "main")
         );
@@ -121,31 +120,38 @@ public final class RustMapClient implements ClientModInitializer {
 
             boolean mapOpen = client.gui.screen() instanceof WorldMapScreen;
             // Feed restored chunks from disk faster when map is open.
-            List<byte[]> restored = this.diskStorage.drainLoadedChunks(mapOpen ? 48 : 16);
-            for (byte[] chunkBatch : restored) {
-                try {
-                    this.bridge.ingestChunks(chunkBatch);
-                } catch (NativeBridgeException e) {
-                    LOGGER.debug("Skipping incompatible cached chunk batch", e);
+            if (CONFIG.enableDiskCache) {
+                List<byte[]> restored = this.diskStorage.drainLoadedChunks(mapOpen ? 48 : 16);
+                for (byte[] chunkBatch : restored) {
+                    try {
+                        this.bridge.ingestChunks(chunkBatch);
+                    } catch (NativeBridgeException e) {
+                        LOGGER.debug("Skipping incompatible cached chunk batch", e);
+                    }
                 }
             }
 
             int playerChunkX = ((int) Math.floor(player.getX())) >> 4;
             int playerChunkZ = ((int) Math.floor(player.getZ())) >> 4;
+            int budget = mapOpen
+                    ? Math.min(16, CONFIG.chunkExtractionBudget * 2)
+                    : CONFIG.chunkExtractionBudget;
             try {
                 this.chunkExtractor.tick(
                         client,
                         level,
                         this.bridge,
-                        this.diskStorage,
+                        CONFIG.enableDiskCache ? this.diskStorage : null,
                         playerChunkX,
                         playerChunkZ,
-                        mapOpen ? 16 : LoadedChunkExtractor.MAX_CHUNKS_PER_TICK
+                        budget
                 );
             } catch (NativeBridgeException e) {
                 LOGGER.warn("Background chunk extraction tick failed", e);
             }
-            this.diskStorage.tickFlushIfDue();
+            if (CONFIG.enableDiskCache) {
+                this.diskStorage.tickFlushIfDue();
+            }
         }
 
         while (this.openMapKey.consumeClick()) {
@@ -270,23 +276,10 @@ public final class RustMapClient implements ClientModInitializer {
                 this.mapCamera,
                 this.chunkExtractor,
                 this.openMapKey,
-                this.showRealChunks,
-                this.showChunkGrid,
-                this.showSlimeChunks,
-                this.structureMask,
-                this.showSpawn,
-                this.showDeaths,
-                this.showDetails,
+                CONFIG,
                 this.activeSeed,
                 this.deathPoints,
                 this.waypoints,
-                v -> this.showRealChunks = v,
-                v -> this.showChunkGrid = v,
-                v -> this.showSlimeChunks = v,
-                m -> this.structureMask = m,
-                v -> this.showSpawn = v,
-                v -> this.showDeaths = v,
-                v -> this.showDetails = v,
                 () -> this.diskStorage.saveWaypoints(this.waypoints),
                 deleted -> {
                     this.dismissedDeathKeys.add(deathKey(deleted.dimensionKey(), deleted.x(), deleted.z()));
