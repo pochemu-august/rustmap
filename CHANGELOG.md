@@ -2,6 +2,11 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [0.5.3] - 2026-12-30
+
+### Fixed
+- **Exact Stronghold 128-ring placement with 0ms main-thread stall:** Restored exact 1-quart vanilla `BiomeSource.findBiomeHorizontal` reservoir sampling using the exact MC 26.4.1 `#minecraft:stronghold_biased_to` biome tag, computed asynchronously on a dedicated background thread when the world seed is set (so opening the map with `M` never freezes while keeping all 128 strongholds synchronized).
+
 ## [0.5.2] - 2026-12-30
 
 ### Performance

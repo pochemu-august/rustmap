@@ -55,8 +55,21 @@ class FfmNativeBridgeTest {
             assertTrue(bridge.sampleBiomeName(1, -1024, 2048).isPresent());
             assertEquals(Optional.of("the_end"), bridge.sampleBiomeName(2, 0, 0));
 
-            List<StructurePin> structs = bridge.findStructures(
-                    0, -4096, 4096, -4096, 4096, StructurePin.ALL_MASK, 512);
+            // Wait briefly for background stronghold ring precomputation to finish (0ms main-thread stall).
+            List<StructurePin> structs = List.of();
+            for (int i = 0; i < 60; i++) {
+                structs = bridge.findStructures(
+                        0, -4096, 4096, -4096, 4096, StructurePin.ALL_MASK, 512);
+                if (structs.stream().anyMatch(p -> p.kind() == StructurePin.STRONGHOLD)) {
+                    break;
+                }
+                try {
+                    Thread.sleep(25L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
             assertFalse(structs.isEmpty());
             assertTrue(structs.stream().anyMatch(p -> p.kind() == StructurePin.VILLAGE));
             assertTrue(structs.stream().anyMatch(p -> p.kind() == StructurePin.STRONGHOLD));

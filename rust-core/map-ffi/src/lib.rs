@@ -334,10 +334,12 @@ pub unsafe extern "C" fn rm_set_world_seed(ctx: *mut RmContext, has_seed: u8, se
             return RmStatus::Ok;
         }
         if ctx.biome_gen.as_deref().map(WorldBiomeGenerator::seed) != Some(seed) {
-            ctx.biome_gen = Some(Arc::new(WorldBiomeGenerator::new(seed)));
+            let gen_arc = Arc::new(WorldBiomeGenerator::new(seed));
+            ctx.biome_gen = Some(Arc::clone(&gen_arc));
             ctx.tile_cache.clear();
             if let Ok(mut sc) = ctx.structure_cache.lock() {
                 sc.clear();
+                sc.precompute_strongholds_async(&gen_arc);
             }
         }
         RmStatus::Ok

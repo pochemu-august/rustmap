@@ -5,6 +5,8 @@
 #![allow(clippy::similar_names)]
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use map_core::Dimension;
 
@@ -15,12 +17,15 @@ use crate::rng::{LegacyRandom, McRandom};
 /// Maximum number of region evaluations retained in [`StructureCache`].
 const MAX_CACHED_REGIONS: usize = 65_536;
 
+type SharedStrongholds = Arc<Mutex<Option<(i64, Vec<StructurePin>)>>>;
+
 /// Per-region cache `(dimension_id, kind_or_complex, rx, rz) -> Option<StructurePin>` plus
-/// cached 128-stronghold ring positions so panning/zooming runs in nanoseconds.
+/// background-computed 128-stronghold ring positions so panning/zooming never stalls.
 #[derive(Debug, Default)]
 pub struct StructureCache {
     regions: HashMap<(u8, u8, i32, i32), Option<StructurePin>>,
-    strongholds: Option<Vec<StructurePin>>,
+    strongholds: SharedStrongholds,
+    stronghold_seed_started: Option<i64>,
 }
 
 impl StructureCache {
@@ -28,14 +33,40 @@ impl StructureCache {
     pub fn new() -> Self {
         Self {
             regions: HashMap::with_capacity(2048),
-            strongholds: None,
+            strongholds: Arc::new(Mutex::new(None)),
+            stronghold_seed_started: None,
         }
     }
 
     /// Clears all cached region lookups (must be called when the world seed changes).
     pub fn clear(&mut self) {
         self.regions.clear();
-        self.strongholds = None;
+        self.stronghold_seed_started = None;
+        if let Ok(mut guard) = self.strongholds.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Spawns a background thread to compute all 128 exact vanilla stronghold rings without
+    /// blocking the main render thread, publishing each completed ring incrementally (the first
+    /// ring around spawn is ready in ~25 ms).
+    pub fn precompute_strongholds_async(&mut self, biome_gen: &Arc<WorldBiomeGenerator>) {
+        let seed = biome_gen.seed();
+        if self.stronghold_seed_started == Some(seed) {
+            return;
+        }
+        self.stronghold_seed_started = Some(seed);
+        let target = Arc::clone(&self.strongholds);
+        let gen_arc = Arc::clone(biome_gen);
+        let _ = thread::Builder::new()
+            .name("rustmap-strongholds".to_owned())
+            .spawn(move || {
+                compute_strongholds_exact_incremental(&gen_arc, |partial| {
+                    if let Ok(mut guard) = target.lock() {
+                        *guard = Some((seed, partial.to_vec()));
+                    }
+                });
+            });
     }
 
     /// Number of cached region entries.
@@ -944,13 +975,136 @@ pub fn find_nearest_biome(
     None
 }
 
-/// Computes all 128 vanilla concentric-ring strongholds (`distance=32, spread=3, count=128`) once
-/// per seed and caches them in [`StructureCache`].
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation
-)]
+/// Exact vanilla `#minecraft:stronghold_biased_to` biome tag from Minecraft 26.4.1.
+#[inline]
+fn is_stronghold_biased_biome(bname: &str) -> bool {
+    matches!(
+        bname,
+        "plains"
+            | "sunflower_plains"
+            | "snowy_plains"
+            | "ice_spikes"
+            | "desert"
+            | "forest"
+            | "flower_forest"
+            | "birch_forest"
+            | "dark_forest"
+            | "pale_garden"
+            | "old_growth_birch_forest"
+            | "old_growth_pine_taiga"
+            | "old_growth_spruce_taiga"
+            | "taiga"
+            | "snowy_taiga"
+            | "savanna"
+            | "savanna_plateau"
+            | "windswept_hills"
+            | "windswept_gravelly_hills"
+            | "windswept_forest"
+            | "windswept_savanna"
+            | "jungle"
+            | "sparse_jungle"
+            | "bamboo_jungle"
+            | "badlands"
+            | "eroded_badlands"
+            | "wooded_badlands"
+            | "meadow"
+            | "cherry_grove"
+            | "grove"
+            | "snowy_slopes"
+            | "frozen_peaks"
+            | "jagged_peaks"
+            | "stony_peaks"
+            | "mushroom_fields"
+    )
+}
+
+/// Computes all 128 vanilla concentric-ring strongholds (`distance=32, spread=3, count=128`) using
+/// the exact 1-quart `BiomeSource.findBiomeHorizontal` reservoir-sampling RNG sequence.
+pub fn compute_strongholds_exact(biome_gen: &WorldBiomeGenerator) -> Vec<StructurePin> {
+    let mut final_list = Vec::new();
+    compute_strongholds_exact_incremental(biome_gen, |partial| {
+        final_list.clear();
+        final_list.extend_from_slice(partial);
+    });
+    final_list
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn compute_strongholds_exact_incremental<F: FnMut(&[StructurePin])>(
+    biome_gen: &WorldBiomeGenerator,
+    mut on_ring_done: F,
+) {
+    const COUNT: usize = 128;
+    const DISTANCE: f64 = 32.0;
+    let mut list = Vec::with_capacity(COUNT);
+    let mut rng = LegacyRandom::new(biome_gen.seed());
+    let mut angle = rng.next_double() * std::f64::consts::TAU;
+    let mut ring_idx = 0usize;
+    let mut ring_count = 0usize;
+    let mut spread = 3usize;
+
+    for i in 0..COUNT {
+        let dist_chunks = (4.0 * DISTANCE + DISTANCE * (ring_idx as f64) * 6.0)
+            + (rng.next_double() - 0.5) * (DISTANCE * 2.5);
+        let cx = (angle.cos() * dist_chunks).round() as i32;
+        let cz = (angle.sin() * dist_chunks).round() as i32;
+
+        // Exact vanilla BiomeSource.findBiomeHorizontal(cx*16+8, 0, cz*16+8, 112, 1, #stronghold_biased_to, rng)
+        let qx0 = (cx * 16 + 8) >> 2;
+        let qz0 = (cz * 16 + 8) >> 2;
+        let mut found = 0i32;
+        let mut best_qx = qx0;
+        let mut best_qz = qz0;
+        for r in 0i32..=28 {
+            for dz in -r..=r {
+                let on_z_edge = dz.abs() == r;
+                for dx in -r..=r {
+                    if !on_z_edge && dx.abs() != r {
+                        continue;
+                    }
+                    let qx = qx0 + dx;
+                    let qz = qz0 + dz;
+                    let bname = biome_name(
+                        biome_gen
+                            .sample_quart(Dimension::Overworld, qx, qz)
+                            .biome_id,
+                    );
+                    if is_stronghold_biased_biome(bname) {
+                        found += 1;
+                        if rng.next_int_bound(found) == 0 {
+                            best_qx = qx;
+                            best_qz = qz;
+                        }
+                    }
+                }
+            }
+        }
+        let bx = (best_qx >> 2) * 16 + 4;
+        let bz = (best_qz >> 2) * 16 + 4;
+
+        list.push(StructurePin {
+            block_x: bx,
+            block_z: bz,
+            kind: StructureKind::Stronghold,
+        });
+
+        angle += std::f64::consts::TAU / (spread as f64);
+        ring_count += 1;
+        if ring_count == spread || i + 1 == COUNT {
+            on_ring_done(&list);
+            ring_idx += 1;
+            ring_count = 0;
+            spread += 2 * spread / (ring_idx + 1);
+            let remaining = COUNT.saturating_sub(i + 1);
+            spread = spread.min(remaining).max(1);
+            angle += rng.next_double() * std::f64::consts::TAU;
+        }
+    }
+}
+
+/// Returns any strongholds in `[min_x..=max_x, min_z..=max_z]` from the background-computed cache
+/// without blocking the caller.
+#[allow(clippy::too_many_arguments)]
 fn collect_strongholds_in_bounds(
     cache: &mut StructureCache,
     biome_gen: &WorldBiomeGenerator,
@@ -961,87 +1115,19 @@ fn collect_strongholds_in_bounds(
     limit: usize,
     out: &mut Vec<StructurePin>,
 ) {
-    let strongholds = cache.strongholds.get_or_insert_with(|| {
-        const COUNT: usize = 128;
-        const DISTANCE: f64 = 32.0;
-        let mut list = Vec::with_capacity(COUNT);
-        let mut rng = LegacyRandom::new(biome_gen.seed());
-        let mut angle = rng.next_double() * std::f64::consts::TAU;
-        let mut ring_idx = 0usize;
-        let mut ring_count = 0usize;
-        let mut spread = 3usize;
-
-        for i in 0..COUNT {
-            let dist_chunks = (4.0 * DISTANCE + DISTANCE * (ring_idx as f64) * 6.0)
-                + (rng.next_double() - 0.5) * (DISTANCE * 2.5);
-            let cx = (angle.cos() * dist_chunks).round() as i32;
-            let cz = (angle.sin() * dist_chunks).round() as i32;
-
-            // Fast coarse snap (step = 4 quarts = 16 blocks, ~60x faster than 1-quart scan so
-            // pressing M never stalls the main thread).
-            let qx0 = (cx * 16 + 8) >> 2;
-            let qz0 = (cz * 16 + 8) >> 2;
-            let mut found = 0i32;
-            let mut best_qx = qx0;
-            let mut best_qz = qz0;
-            for r in (0i32..=28).step_by(4) {
-                let mut dz = -r;
-                while dz <= r {
-                    let on_z_edge = dz.abs() == r;
-                    let mut dx = -r;
-                    while dx <= r {
-                        if on_z_edge || dx.abs() == r {
-                            let qx = qx0 + dx;
-                            let qz = qz0 + dz;
-                            let s = biome_gen.sample_quart(Dimension::Overworld, qx, qz);
-                            if !is_water_biome(s.biome_id)
-                                && !matches!(
-                                    biome_name(s.biome_id),
-                                    "beach"
-                                        | "snowy_beach"
-                                        | "stony_shore"
-                                        | "swamp"
-                                        | "mangrove_swamp"
-                                        | "mushroom_fields"
-                                )
-                            {
-                                found += 1;
-                                if rng.next_int_bound(found) == 0 {
-                                    best_qx = qx;
-                                    best_qz = qz;
-                                }
-                            }
-                        }
-                        dx += 4;
-                    }
-                    dz += 4;
-                }
-            }
-            let bx = ((best_qx << 2) >> 4) * 16 + 4;
-            let bz = ((best_qz << 2) >> 4) * 16 + 4;
-
-            list.push(StructurePin {
-                block_x: bx,
-                block_z: bz,
-                kind: StructureKind::Stronghold,
-            });
-
-            angle += std::f64::consts::TAU / (spread as f64);
-            ring_count += 1;
-            if ring_count == spread {
-                ring_idx += 1;
-                ring_count = 0;
-                spread += 2 * spread / (ring_idx + 1);
-                let remaining = COUNT.saturating_sub(i + 1);
-                spread = spread.min(remaining).max(1);
-                angle += rng.next_double() * std::f64::consts::TAU;
-            }
-        }
-        list
-    });
+    let seed = biome_gen.seed();
+    let Ok(guard) = cache.strongholds.lock() else {
+        return;
+    };
+    let Some((cached_seed, strongholds)) = guard.as_ref() else {
+        return;
+    };
+    if *cached_seed != seed {
+        return;
+    }
 
     let mut added = 0usize;
-    for &pin in strongholds.iter() {
+    for &pin in strongholds {
         if pin.block_x >= min_x
             && pin.block_x <= max_x
             && pin.block_z >= min_z
