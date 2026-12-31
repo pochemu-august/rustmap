@@ -9,7 +9,7 @@ import java.util.Optional;
  */
 public interface NativeBridge extends AutoCloseable {
     /** Expected C-ABI version exported by {@code rm_abi_version()}. */
-    int EXPECTED_ABI_VERSION = 11;
+    int EXPECTED_ABI_VERSION = 12;
 
     /** Overlay flag bit 0: render explored real chunks on top of the biome seed map. */
     int OVERLAY_REAL_CHUNKS = 1 << 0;
@@ -17,6 +17,8 @@ public interface NativeBridge extends AutoCloseable {
     int OVERLAY_CHUNK_GRID = 1 << 1;
     /** Overlay flag bit 2: highlight Overworld slime chunks. */
     int OVERLAY_SLIME_CHUNKS = 1 << 2;
+    /** Overlay flag bit 3: render realistic Top-Down Terrain View instead of flat biome colors. */
+    int OVERLAY_TERRAIN_VIEW = 1 << 3;
 
     /** Returned by {@link #dimensionFromKey(String)} for an unrecognised registry key. */
     int DIMENSION_UNKNOWN = -1;

@@ -10,9 +10,9 @@
 
 > **Languages:** **English** | [Русский](README.ru.md)
 
-**RustMap** is a high-performance, client-side Fabric mod for **Minecraft 26.4.1** that renders an interactive, infinite in-game **2D Seed Map Atlas** across the full **±30,000,000** world — combining web-grade seed mapping (`Chunkbase` / `mcseedshare`) with a persistent `Xaero`-style explored world overlay.
+**RustMap** is a high-performance, client-side Fabric mod for **Minecraft 26.4.1** that renders an interactive, infinite in-game **2D Seed & Top-Down Terrain Atlas** across the full **±30,000,000** world — combining realistic `MinecraftSearch`-style top-down terrain synthesis & UI with seamless replacement by real explored chunks.
 
-All heavy computation — exact Minecraft 26.4.1 3D climate & cubic Hermite terrain splines, a full safe-Rust port of [`Cubitect/cubiomes`](https://github.com/Cubitect/cubiomes) extended to 26.4.1, background `rayon` tile & structure workers, and division-free scanline compositing — runs in a native **Rust** core (`rustmap_native`) bridged via **Java 25+ Foreign Function & Memory (FFM) API** with **zero render-thread stalls**.
+All heavy computation — exact Minecraft 26.4.1 3D climate & analytical continuous terrain splines, procedural top-down terrain synthesis (bathymetry, icebergs, beaches, cliffs, forest canopies), a full safe-Rust port of [`Cubitect/cubiomes`](https://github.com/Cubitect/cubiomes) extended to 26.4.1, progressive multi-resolution LOD `rayon` workers, and division-free scanline compositing — runs in a native **Rust** core (`rustmap_native`) bridged via **Java 25+ Foreign Function & Memory (FFM) API** (C-ABI v12) with **zero render-thread stalls**.
 
 ---
 
@@ -26,7 +26,12 @@ All heavy computation — exact Minecraft 26.4.1 3D climate & cubic Hermite terr
   - **Overworld (19):** Village (*5 pools + Zombie flag*), Pillager Outpost (*0.2 reducer + 10-chunk exclusion + rotated sample*), Desert Pyramid, Jungle Temple, Swamp Hut, Ocean Monument (*Y=36 deep ocean + 29-block volume*), Woodland Mansion (*incl. Pale Garden*), Ancient City (*rotated Jigsaw `city_center` at Y=-27*), Stronghold (*exact 128 concentric rings*), Trial Chambers (*exact Y in -40..-20*), Shipwreck (*Beached flag*), Ruined Portal (*Giant & Underground flags*), Igloo (*Basement flag*), Buried Treasure, Mineshaft (*Mesa variant*), Ocean Ruins, Trail Ruins, **Abandoned Camp (MC 26.4.1)**, Amethyst Geode (*exact Y*), Desert Well, plus exact seed **World Spawn** estimation.
   - **Nether (4):** Nether Fortress, Bastion Remnant (*Treasure Bastion flag + basalt deltas Fortress fallback*), Ruined Portal, Nether Fossil.
   - **The End (3):** End City, **End City with Ship / Elytra** (*full recursive `EndCityPieces` AABB collision solver*), End Gateway.
-- **Web-Smooth Zero-Stall Architecture:**
+- **Realistic Top-Down Terrain View (`T`) + Seamless Real-Chunk Replacement:**
+  - Synthesizes unexplored regions as if chunks were already loaded from above: ocean bathymetry, Frozen Ocean snow-capped icebergs & ice floes with water shadows, sandy/stony beaches, steep mountain stone & 17-band Badlands terracotta strata, altitude snowlines, procedural forest canopies with NW sun crown drop-shadows, glowing Nether lava basins, and End outer islands.
+  - As you explore in-game, real loaded chunks (with exact small lava ponds, cave openings, paths, and player builds) smoothly dissolve (240 ms) over the predicted terrain. Toggle between **Top-Down Terrain View** and **Classic Biome Palette** anytime with **`T`**.
+- **Immersive MinecraftSearch-Inspired Dark-Emerald UI & Effects:**
+  - Dynamic top/left world coordinate rulers (`X →`, `Z ↓`), 3-dimension preview switcher (`Overworld` / `Nether` / `The End` with automatic `÷8 / ×8` scaling), inline **`X / Z / Go!`** jump bar, left animated slide-out tool drawer, right layer & `+/-` zoom dock, bottom 1-click structure quick-filter bar, live colored biome swatch pill, cursor-anchored smooth zoom, and expanding radar target pulses.
+- **Web-Smooth Progressive LOD Pyramid:**
   - **Dual Async `rayon` Workers:** Missing 2D biome tiles (`TileCache`, 2,048-tile LRU + 220 ms crossfade + parent-tile fallback) and uncached structure regions (`StructureCache`, two-generation 131k-entry region store + incremental 128-ring strongholds) both run asynchronously off the render thread (`< 0.05 ms` UI queries).
   - **Scanline-Cached Compositor & `O(1)` Surface Cache:** Horizontal scanline cursors deduplicate tile, chunk, and slime-chunk lookups by 20–60× while `WorldCache` stores compact `2 KiB` 16×16 top surfaces (~32 MiB for 16,000 explored chunks).
 - **Persistent Explored Chunks, Custom Waypoints & Death Markers:**
@@ -80,6 +85,7 @@ flowchart LR
 | `Left Drag` or `WASD` / `Arrows` | Smooth pan anywhere across `±30,000,000` blocks |
 | `Mouse Wheel` or `Q` / `E` / `-` / `=` | Smooth exponential zoom (`0.25` .. `96` blocks/pixel) |
 | `Right Click` | Context menu: **Teleport** (smart pin snap & Y), **Add Waypoint**, **Copy X, Z**, **Nether ↔ Overworld (`÷8 / ×8`)**, **Center** |
+| `T` | Switch between **Top-Down Realistic Terrain View** and **Classic Biome Palette** |
 | `C` | Toggle explored real chunks overlay |
 | `F` | Open / close 3-tab drawer (`Structs` / `Biomes` / `Points`) & `X, Z` coordinate jump |
 | `G` | Toggle Xaero-style `16×16` chunk grid & `512×512` region borders |
@@ -137,14 +143,14 @@ cd ../minecraft-mod
 ./gradlew clean build --no-daemon
 ```
 
-The distributable mod JAR (with the release native library embedded under `natives/<os>-<arch>/`) is produced at `minecraft-mod/build/libs/rustmap-0.9.0.jar`.
+The distributable mod JAR (with the release native library embedded under `natives/<os>-<arch>/`) is produced at `minecraft-mod/build/libs/rustmap-1.0.0.jar`.
 
 ---
 
 ## Documentation
 
-- **English:** [Architecture Overview](docs/en/architecture.md) · [C-ABI v11 & Java FFM Contract](docs/en/ffi-abi.md) · [Changelog](CHANGELOG.md)
-- **Русский:** [Обзор архитектуры](docs/ru/architecture.md) · [Контракт C-ABI v11 и Java FFM](docs/ru/ffi-abi.md)
+- **English:** [Architecture Overview](docs/en/architecture.md) · [C-ABI v12 & Java FFM Contract](docs/en/ffi-abi.md) · [Changelog](CHANGELOG.md)
+- **Русский:** [Обзор архитектуры](docs/ru/architecture.md) · [Контракт C-ABI v12 и Java FFM](docs/ru/ffi-abi.md)
 
 ## License & Acknowledgments
 

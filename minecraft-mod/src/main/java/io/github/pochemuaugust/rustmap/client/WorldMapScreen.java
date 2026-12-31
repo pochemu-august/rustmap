@@ -37,14 +37,23 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Fullscreen infinite 2D Seed Map Atlas with Obsidian Dark UI, 3-tab side drawer (Structures,
- * Biomes, Waypoints), Xaero-style chunk grid &amp; slime chunk overlays, custom waypoint dialog,
- * and right-click teleport menu.
+ * Fullscreen infinite 2D Seed &amp; Terrain Atlas with an immersive MinecraftSearch-inspired
+ * dark-emerald floating HUD:
+ * <ul>
+ *   <li>Dynamic top/left world coordinate rulers ({@code X →}, {@code Z ↓}).</li>
+ *   <li>Top-left floating bar: clickable Seed pill, 3-dimension preview switcher
+ *       (Overworld / Nether / End), inline {@code X / Z / Go!} coordinate jump, and Center button.</li>
+ *   <li>Left floating tool rail with animated slide-out drawer (Structures, Biomes, Waypoints, Settings).</li>
+ *   <li>Right floating layer &amp; zoom dock (Top-Down Terrain View {@code T}, Real Chunks {@code C},
+ *       Chunk Grid {@code G}, Slime Chunks, Spawn, Deaths, Telemetry {@code I}, and {@code +/-} zoom).</li>
+ *   <li>Bottom-center 1-click Structure Quick-Filter dock + live Cursor Biome Swatch pill.</li>
+ *   <li>Smooth cursor-anchored exponential zoom, fly-to transitions, and radar target pulses.</li>
+ * </ul>
  */
 @Environment(EnvType.CLIENT)
 public final class WorldMapScreen extends Screen {
     private static final Logger LOGGER = LoggerFactory.getLogger(RustMapClient.MOD_ID);
-    private static final double KEY_PAN_PIXELS_PER_SEC = 440.0;
+    private static final double KEY_PAN_PIXELS_PER_SEC = 460.0;
     private static final double KEY_ZOOM_PER_SEC = 2.6;
     private static final double ULTRA_DENSE_MAX_BPP = 3.5;
     private static final double DENSE_STRUCTURE_MAX_BPP = 8.0;
@@ -73,52 +82,66 @@ public final class WorldMapScreen extends Screen {
                     | StructurePin.bit(StructurePin.BASTION_REMNANT)
                     | StructurePin.bit(StructurePin.END_CITY_SHIP);
     private static final long STRUCTURE_QUERY_MIN_INTERVAL_NANOS = 75_000_000L;
+    private static final long PULSE_DURATION_NANOS = 2_400_000_000L;
 
-    // Unified Obsidian Dark Design Tokens
-    private static final int COL_PANEL_BG = 0xEE0B0D12;
-    private static final int COL_PANEL_HEADER = 0xF412151D;
-    private static final int COL_INPUT_BG = 0xF0080A0E;
-    private static final int COL_BORDER = 0xFF232833;
-    private static final int COL_BORDER_ACTIVE = 0xFF475266;
-    private static final int COL_BTN_BG = 0xE611141B;
-    private static final int COL_BTN_HOVER = 0xF21B202A;
-    private static final int COL_BTN_ACTIVE = 0xF21E2430;
-    private static final int COL_ACCENT = 0xFFD8E0EC;
-    private static final int COL_TEXT_PRIMARY = 0xFFECEFF4;
-    private static final int COL_TEXT_SECONDARY = 0xFF8892A2;
-    private static final int COL_SWITCH_OFF = 0xFF1D222C;
-    private static final int COL_SWITCH_ON = 0xFF3E4B61;
-    private static final int COL_KNOB_OFF = 0xFF667184;
-    private static final int COL_KNOB_ON = 0xFFF1F5F9;
-    private static final int COL_SPAWN_ACCENT = 0xFF5EC28B;
-    private static final int COL_DEATH_ACCENT = 0xFFD95353;
-    private static final int COL_GRID_ACCENT = 0xFF94A3B8;
-    private static final int COL_SLIME_ACCENT = 0xFF4ADE80;
-    private static final int COL_WARN_ACCENT = 0xFFE8B43C;
+    // MinecraftSearch Dark-Obsidian & Emerald Design Tokens
+    private static final int COL_PANEL_BG = 0xEC0D1117;
+    private static final int COL_PANEL_HEADER = 0xF4151B24;
+    private static final int COL_INPUT_BG = 0xF2080B10;
+    private static final int COL_SHADOW = 0x58000000;
+    private static final int COL_BEVEL_TOP = 0x1AFFFFFF;
+    private static final int COL_BORDER = 0xFF242E3D;
+    private static final int COL_BORDER_ACTIVE = 0xFF475569;
+    private static final int COL_BTN_BG = 0xE8121720;
+    private static final int COL_BTN_HOVER = 0xF41D2533;
+    private static final int COL_BTN_ACTIVE = 0xF41B2838;
+    private static final int COL_EMERALD = 0xFF22C55E;
+    private static final int COL_EMERALD_DARK = 0xEA15803D;
+    private static final int COL_EMERALD_HOVER = 0xF216A34A;
+    private static final int COL_EMERALD_GLOW = 0x4022C55E;
+    private static final int COL_ACCENT = 0xFFE2E8F0;
+    private static final int COL_TEXT_PRIMARY = 0xFFF1F5F9;
+    private static final int COL_TEXT_SECONDARY = 0xFF94A3B8;
+    private static final int COL_SWITCH_OFF = 0xFF1D2430;
+    private static final int COL_SWITCH_ON = 0xFF16A34A;
+    private static final int COL_KNOB_OFF = 0xFF64748B;
+    private static final int COL_KNOB_ON = 0xFFF8FAFC;
+    private static final int COL_SPAWN_ACCENT = 0xFF22C55E;
+    private static final int COL_DEATH_ACCENT = 0xFFEF4444;
+    private static final int COL_WARN_ACCENT = 0xFFF59E0B;
 
     // Layout metrics
-    private static final int PAD = 10;
-    private static final int TOP_Y = 10;
-    private static final int TOP_H = 22;
-    private static final int DRAWER_X = PAD;
-    private static final int DRAWER_Y = TOP_Y + TOP_H + 6;
-    private static final int DRAWER_W = 210;
-    private static final int TAB_H = 20;
+    private static final int RULER_THICKNESS = 13;
+    private static final int TOP_BAR_X = RULER_THICKNESS + 7;
+    private static final int TOP_BAR_Y = RULER_THICKNESS + 5;
+    private static final int TOP_BAR_H = 22;
+    private static final int RAIL_X = TOP_BAR_X;
+    private static final int RAIL_Y = TOP_BAR_Y + TOP_BAR_H + 8;
+    private static final int RAIL_BTN = 24;
+    private static final int RAIL_GAP = 4;
+    private static final int DRAWER_BASE_X = RAIL_X + RAIL_BTN + 6;
+    private static final int DRAWER_Y = RAIL_Y;
+    private static final int DRAWER_W = 214;
+    private static final int DRAWER_HEADER_H = 20;
     private static final int ROW_H = 20;
-    private static final int CTX_MENU_W = 182;
+    private static final int RIGHT_BTN = 24;
+    private static final int RIGHT_GAP = 4;
+    private static final int BOTTOM_TILE = 22;
+    private static final int BOTTOM_GAP = 3;
+    private static final int CTX_MENU_W = 186;
     private static final int CTX_HEADER_H = 19;
     private static final int CTX_ITEM_H = 20;
     private static final int CTX_ITEM_COUNT = 5;
     private static final int WP_DIALOG_W = 236;
     private static final int WP_DIALOG_H = 148;
-    private static final int WARN_W = 310;
-    private static final int WARN_H = 128;
+    private static final int WARN_W = 316;
+    private static final int WARN_H = 130;
 
     private static final int TAB_STRUCTURES = 0;
     private static final int TAB_BIOMES = 1;
     private static final int TAB_WAYPOINTS = 2;
 
-    // Cached Minecraft ItemStacks for all 26 structure & feature kinds + map overlays
+    // Cached Minecraft ItemStacks for all 26 structure & feature kinds + UI dock icons
     private static final ItemStack[] STRUCTURE_ICONS = {
             new ItemStack(Items.BELL),               // 0: Village
             new ItemStack(Items.CROSSBOW),           // 1: Pillager Outpost
@@ -147,10 +170,26 @@ public final class WorldMapScreen extends Screen {
             new ItemStack(Items.ELYTRA),             // 24: End City (with Ship / Elytra)
             new ItemStack(Items.ENDER_PEARL)         // 25: End Gateway
     };
+    private static final ItemStack[] DIM_ICONS = {
+            new ItemStack(Items.GRASS_BLOCK),
+            new ItemStack(Items.NETHERRACK),
+            new ItemStack(Items.END_STONE)
+    };
+    private static final ItemStack ICON_TERRAIN = new ItemStack(Items.MOSS_BLOCK);
+    private static final ItemStack ICON_CHUNKS = new ItemStack(Items.BRICKS);
     private static final ItemStack ICON_SPAWN = new ItemStack(Items.COMPASS);
     private static final ItemStack ICON_DEATH = new ItemStack(Items.SKELETON_SKULL);
     private static final ItemStack ICON_GRID = new ItemStack(Items.IRON_BARS);
     private static final ItemStack ICON_SLIME = new ItemStack(Items.SLIME_BALL);
+    private static final ItemStack ICON_INFO = new ItemStack(Items.SPYGLASS);
+    private static final ItemStack ICON_STRUCTS_TAB = new ItemStack(Items.CHEST);
+    private static final ItemStack ICON_BIOMES_TAB = new ItemStack(Items.FILLED_MAP);
+    private static final ItemStack ICON_POINTS_TAB = new ItemStack(Items.NETHER_STAR);
+    private static final ItemStack ICON_SETTINGS = new ItemStack(Items.COMPARATOR);
+
+    private static final int[] RULER_STEPS = {
+            16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 262144, 1048576
+    };
 
     private final NativeBridge bridge;
     private final Map2dRenderer map2dRenderer;
@@ -164,14 +203,29 @@ public final class WorldMapScreen extends Screen {
     private final Runnable onWaypointsChanged;
     private final Consumer<DeathPoint> onDeleteDeath;
 
+    // Preview dimension state (-1 until initialized from player's dimension)
+    private int viewDimId = -1;
+
+    // Drawer & animations
     private boolean drawerOpen;
+    private float drawerSlideAnim;
     private boolean structWarnOpen;
+    private int pendingEnableKindAfterWarn = -1;
     private int activeTab = TAB_STRUCTURES;
     private int drawerScroll;
+    private int bottomDockScroll;
     private long lastFrameNanos;
     private String lastRenderErrorKey = "";
     private String statusToast = "";
     private long statusToastUntilNanos;
+
+    // Animated radar target pulse (triggered on Go!, Find Structure, or Find Biome)
+    private int pulseWorldX;
+    private int pulseWorldZ;
+    private int pulseDimId = Integer.MIN_VALUE;
+    private int pulseColor = COL_EMERALD;
+    private long pulseStartNanos;
+    private long pulseUntilNanos;
 
     // Temporary pin shown after Biome Finder locates a biome
     private String foundBiomeName;
@@ -181,8 +235,31 @@ public final class WorldMapScreen extends Screen {
     private int foundBiomeDim = Integer.MIN_VALUE;
 
     // Styled EditBoxes
+    private EditBox coordXBox;
+    private EditBox coordZBox;
     private EditBox searchBox;
     private EditBox wpNameBox;
+
+    // Top-left bar layout bounds
+    private int seedPillX;
+    private int seedPillW;
+    private int dimBarX;
+    private int coordBarX;
+    private int coordBarW;
+    private int goBtnX;
+    private int goBtnW;
+    private int centerBtnX;
+
+    // Bottom quick-structure dock layout bounds
+    private int bottomDockX;
+    private int bottomDockY;
+    private int bottomDockW;
+    private int bottomDockVisibleCount;
+    private boolean bottomDockHasPaging;
+
+    // Top-right telemetry pill bounds
+    private int infoPillX;
+    private int infoPillW;
 
     // Waypoint creation modal state
     private boolean wpDialogOpen;
@@ -190,18 +267,6 @@ public final class WorldMapScreen extends Screen {
     private int wpDialogZ;
     private int wpDialogColorIdx;
     private int wpDialogIconIdx;
-
-    // Toolbar bounds
-    private int btnChunksX;
-    private int btnChunksW;
-    private int btnFilterX;
-    private int btnFilterW;
-    private int btnInfoX;
-    private int btnInfoW;
-    private int btnSettingsX;
-    private int btnSettingsW;
-    private int infoPillX;
-    private int infoPillW;
 
     // Map drag & right-click context menu state
     private boolean mapDragging;
@@ -231,6 +296,7 @@ public final class WorldMapScreen extends Screen {
     private int cachedCursorQx = Integer.MIN_VALUE;
     private int cachedCursorQz = Integer.MIN_VALUE;
     private Optional<String> cachedCursorBiome = Optional.empty();
+    private int cachedCursorSwatch = 0xFF475569;
 
     private boolean spawnEstQueried;
     private Optional<int[]> cachedSpawnEst = Optional.empty();
@@ -288,12 +354,49 @@ public final class WorldMapScreen extends Screen {
         this.mapDragging = false;
         this.rmbPressed = false;
         this.rmbDragged = false;
-        computeToolbarLayout();
+        if (this.viewDimId < 0 && this.minecraft != null && this.minecraft.level != null) {
+            String dimKey = this.minecraft.level.dimension().identifier().toString();
+            this.viewDimId = LoadedChunkExtractor.resolveDimensionId(this.bridge, dimKey);
+        } else if (this.viewDimId < 0) {
+            this.viewDimId = 0;
+        }
 
+        computeTopBarLayout();
+
+        // Top-left inline X / Z coordinate jump inputs (MinecraftSearch style)
+        this.coordXBox = new EditBox(
+                this.font,
+                this.coordBarX + 16,
+                TOP_BAR_Y + 7,
+                46,
+                12,
+                Component.literal("X")
+        );
+        this.coordXBox.setBordered(false);
+        this.coordXBox.setMaxLength(11);
+        this.coordXBox.setTextColor(COL_TEXT_PRIMARY);
+        this.coordXBox.setHint(Component.literal("0"));
+        addRenderableWidget(this.coordXBox);
+
+        this.coordZBox = new EditBox(
+                this.font,
+                this.coordBarX + 76,
+                TOP_BAR_Y + 7,
+                46,
+                12,
+                Component.literal("Z")
+        );
+        this.coordZBox.setBordered(false);
+        this.coordZBox.setMaxLength(11);
+        this.coordZBox.setTextColor(COL_TEXT_PRIMARY);
+        this.coordZBox.setHint(Component.literal("0"));
+        addRenderableWidget(this.coordZBox);
+
+        // Side drawer search box
         this.searchBox = new EditBox(
                 this.font,
-                DRAWER_X + 10,
-                DRAWER_Y + TAB_H + 10,
+                DRAWER_BASE_X + 10,
+                DRAWER_Y + DRAWER_HEADER_H + 10,
                 DRAWER_W - 66,
                 14,
                 Component.translatable("screen.rustmap.search_hint")
@@ -305,6 +408,7 @@ public final class WorldMapScreen extends Screen {
         this.searchBox.setResponder(v -> this.drawerScroll = 0);
         addRenderableWidget(this.searchBox);
 
+        // Waypoint modal name input
         int dlgX = (this.width - WP_DIALOG_W) / 2;
         int dlgY = (this.height - WP_DIALOG_H) / 2;
         this.wpNameBox = new EditBox(
@@ -324,31 +428,52 @@ public final class WorldMapScreen extends Screen {
         syncEditBoxVisibility();
     }
 
-    private void computeToolbarLayout() {
-        int x = PAD;
-        this.btnChunksX = x;
-        this.btnChunksW = this.font.width(Component.translatable("screen.rustmap.chunks")) + 18;
-        x += this.btnChunksW + 6;
+    private void computeTopBarLayout() {
+        int x = TOP_BAR_X;
+        String seedText = this.activeSeed.isPresent()
+                ? (Component.translatable("screen.rustmap.seed_label").getString()
+                        + ": " + this.activeSeed.getAsLong())
+                : Component.translatable("screen.rustmap.no_seed_toast").getString();
+        if (this.font.width(seedText) > 165) {
+            seedText = this.font.plainSubstrByWidth(seedText, 159) + "..";
+        }
+        this.seedPillX = x;
+        this.seedPillW = this.font.width(seedText) + 14;
+        x += this.seedPillW + 5;
 
-        this.btnFilterX = x;
-        this.btnFilterW = this.font.width(Component.translatable("screen.rustmap.filters")) + 26;
-        x += this.btnFilterW + 6;
+        this.dimBarX = x;
+        x += (22 * 3 + 4) + 5;
 
-        this.btnInfoX = x;
-        this.btnInfoW = this.font.width(Component.translatable("screen.rustmap.info")) + 18;
-        x += this.btnInfoW + 6;
-
-        this.btnSettingsX = x;
-        this.btnSettingsW = this.font.width(Component.translatable("screen.rustmap.settings")) + 18;
+        this.coordBarX = x;
+        this.goBtnW = Math.max(28, this.font.width(Component.translatable("screen.rustmap.go")) + 10);
+        this.coordBarW = 126;
+        this.goBtnX = this.coordBarX + this.coordBarW + 3;
+        this.centerBtnX = this.goBtnX + this.goBtnW + 4;
     }
 
     private void syncEditBoxVisibility() {
-        boolean showSearch = this.drawerOpen && !this.wpDialogOpen && !this.structWarnOpen
+        boolean modalBlocking = this.wpDialogOpen || this.structWarnOpen;
+        boolean showTopCoords = !modalBlocking && (this.centerBtnX + 24 < this.width - 40);
+        if (this.coordXBox != null && this.coordZBox != null) {
+            this.coordXBox.setVisible(showTopCoords);
+            this.coordXBox.active = showTopCoords;
+            this.coordZBox.setVisible(showTopCoords);
+            this.coordZBox.active = showTopCoords;
+            if (!showTopCoords) {
+                this.coordXBox.setFocused(false);
+                this.coordZBox.setFocused(false);
+            }
+        }
+
+        boolean showSearch = this.drawerOpen
+                && this.drawerSlideAnim > 0.85f
+                && !modalBlocking
                 && ((this.activeTab == TAB_STRUCTURES && this.config.enableStructurePrediction)
                         || this.activeTab == TAB_BIOMES);
         if (this.searchBox != null) {
             this.searchBox.setVisible(showSearch);
             this.searchBox.active = showSearch;
+            this.searchBox.setPosition(currentDrawerX() + 10, DRAWER_Y + DRAWER_HEADER_H + 10);
             this.searchBox.setWidth(this.activeTab == TAB_STRUCTURES ? (DRAWER_W - 66) : (DRAWER_W - 20));
             if (!showSearch) {
                 this.searchBox.setFocused(false);
@@ -368,12 +493,27 @@ public final class WorldMapScreen extends Screen {
         }
     }
 
+    private int currentDrawerX() {
+        float t = this.drawerSlideAnim;
+        float ease = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+        int hiddenX = -DRAWER_W - 8;
+        return Math.round(hiddenX + (DRAWER_BASE_X - hiddenX) * ease);
+    }
+
     private void playClickSound() {
         if (this.config.enableUiSounds && this.minecraft != null) {
             this.minecraft.getSoundManager().play(
                     SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK)
             );
         }
+    }
+
+    private static String dimensionKeyForId(int dimId) {
+        return switch (dimId) {
+            case 1 -> "minecraft:the_nether";
+            case 2 -> "minecraft:the_end";
+            default -> "minecraft:overworld";
+        };
     }
 
     @Override
@@ -398,16 +538,38 @@ public final class WorldMapScreen extends Screen {
             return;
         }
 
-        boolean typing = this.wpDialogOpen || this.structWarnOpen
-                || (this.searchBox != null && this.searchBox.isFocused());
+        // Advance smooth camera glide & drawer slide animations
+        this.camera.tickSmooth(dt);
+        float prevSlide = this.drawerSlideAnim;
+        float targetSlide = this.drawerOpen ? 1.0f : 0.0f;
+        if (Math.abs(targetSlide - this.drawerSlideAnim) > 0.004f) {
+            float step = (float) Math.min(1.0, dt * 8.5);
+            this.drawerSlideAnim += (targetSlide - this.drawerSlideAnim) * step;
+        } else {
+            this.drawerSlideAnim = targetSlide;
+        }
+        if ((prevSlide <= 0.85f) != (this.drawerSlideAnim <= 0.85f)) {
+            syncEditBoxVisibility();
+        }
+
+        boolean typing = this.wpDialogOpen
+                || this.structWarnOpen
+                || (this.searchBox != null && this.searchBox.isFocused())
+                || (this.coordXBox != null && this.coordXBox.isFocused())
+                || (this.coordZBox != null && this.coordZBox.isFocused());
         if (!typing) {
             pollContinuousKeyboardNavigation(dt);
         }
 
         LocalPlayer player = mc.player;
         ClientLevel level = mc.level;
-        String dimKey = level.dimension().identifier().toString();
-        int dimId = LoadedChunkExtractor.resolveDimensionId(this.bridge, dimKey);
+        String playerDimKey = level.dimension().identifier().toString();
+        int playerDimId = LoadedChunkExtractor.resolveDimensionId(this.bridge, playerDimKey);
+        if (this.viewDimId < 0) {
+            this.viewDimId = playerDimId;
+        }
+        int dimId = this.viewDimId;
+        String viewDimKey = (dimId == playerDimId) ? playerDimKey : dimensionKeyForId(dimId);
 
         double px = player.getX();
         double py = player.getY();
@@ -416,7 +578,7 @@ public final class WorldMapScreen extends Screen {
         float pPitch = player.getXRot();
         PlayerInfo playerInfo;
         if (this.cachedPlayerInfo != null
-                && dimId == this.lastPlayerDim
+                && playerDimId == this.lastPlayerDim
                 && Double.compare(px, this.lastPlayerX) == 0
                 && Double.compare(py, this.lastPlayerY) == 0
                 && Double.compare(pz, this.lastPlayerZ) == 0
@@ -424,9 +586,9 @@ public final class WorldMapScreen extends Screen {
                 && Float.compare(pPitch, this.lastPlayerPitch) == 0) {
             playerInfo = this.cachedPlayerInfo;
         } else {
-            playerInfo = this.bridge.updatePlayer(px, py, pz, pYaw, pPitch, dimId);
+            playerInfo = this.bridge.updatePlayer(px, py, pz, pYaw, pPitch, playerDimId);
             this.cachedPlayerInfo = playerInfo;
-            this.lastPlayerDim = dimId;
+            this.lastPlayerDim = playerDimId;
             this.lastPlayerX = px;
             this.lastPlayerY = py;
             this.lastPlayerZ = pz;
@@ -444,8 +606,14 @@ public final class WorldMapScreen extends Screen {
         if (this.config.showSlimeChunks) {
             overlayFlags |= NativeBridge.OVERLAY_SLIME_CHUNKS;
         }
+        if (this.config.showTerrainView) {
+            overlayFlags |= NativeBridge.OVERLAY_TERRAIN_VIEW;
+        }
 
-        // 1. Render 2D map + explored chunks + chunk grid + slime chunks + vector player arrow.
+        double arrowX = (dimId == playerDimId) ? px : 1.0e12;
+        double arrowZ = (dimId == playerDimId) ? pz : 1.0e12;
+
+        // 1. Render 2D atlas (Terrain View or Biome Palette + LOD Pyramid + smooth Real Chunks).
         CacheStats frameStats = null;
         try {
             frameStats = this.map2dRenderer.render2d(
@@ -454,8 +622,8 @@ public final class WorldMapScreen extends Screen {
                     this.camera,
                     dimId,
                     overlayFlags,
-                    px,
-                    pz,
+                    arrowX,
+                    arrowZ,
                     pYaw,
                     this.width,
                     this.height
@@ -472,11 +640,19 @@ public final class WorldMapScreen extends Screen {
             frameStats = this.bridge.cacheStats();
         }
 
+        // Subtle atmospheric framing vignette around the map edges
+        renderEdgeVignette(guiGraphics);
+
         int mouseX = guiGraphics.mouseX();
         int mouseY = guiGraphics.mouseY();
+        computeBottomDockLayout(dimId);
         boolean pointerOverUi = this.wpDialogOpen || this.structWarnOpen || isPointerOverUi(mouseX, mouseY);
 
-        // 2. Render structure, biome-pin, spawn, death, and custom waypoint icons.
+        // 2. Render radar target pulse + structure, biome, spawn, death, and waypoint pins.
+        if (now < this.pulseUntilNanos && this.pulseDimId == dimId) {
+            renderTargetRadarPulse(guiGraphics, now);
+        }
+
         HoveredMarker hovered = null;
         double currentBpp = this.camera.blocksPerPixel();
         if (this.config.enableStructurePrediction
@@ -505,29 +681,58 @@ public final class WorldMapScreen extends Screen {
             }
         }
         if (this.config.showSpawn) {
-            HoveredMarker sp = renderSpawnMarker(guiGraphics, level, dimKey, mouseX, mouseY, pointerOverUi);
+            HoveredMarker sp = renderSpawnMarker(guiGraphics, level, viewDimKey, mouseX, mouseY, pointerOverUi);
             if (sp != null) {
                 hovered = sp;
             }
         }
         if (this.config.showDeaths && !this.deathPoints.isEmpty()) {
-            HoveredMarker dp = renderDeathMarkers(guiGraphics, dimKey, mouseX, mouseY, pointerOverUi);
+            HoveredMarker dp = renderDeathMarkers(guiGraphics, viewDimKey, mouseX, mouseY, pointerOverUi);
             if (dp != null) {
                 hovered = dp;
             }
         }
-        HoveredMarker wpHover = renderWaypointMarkers(guiGraphics, dimKey, mouseX, mouseY, pointerOverUi);
+        HoveredMarker wpHover = renderWaypointMarkers(guiGraphics, viewDimKey, mouseX, mouseY, pointerOverUi);
         if (wpHover != null) {
             hovered = wpHover;
         }
 
-        // 3. Render unified Obsidian Dark toolbar & 3-tab drawer.
-        renderTopToolbar(guiGraphics, dimKey, playerInfo, frameStats, mouseX, mouseY);
-        if (this.drawerOpen) {
-            renderSideDrawer(guiGraphics, dimId, dimKey, mouseX, mouseY);
+        // 3. MinecraftSearch Coordinate Rulers (Top X-axis & Left Z-axis)
+        renderCoordinateRulers(guiGraphics);
+
+        // 4. Floating HUD Docks: Top-Left Command Bar, Left Tool Rail + Slide Drawer,
+        //    Right Layer & Zoom Dock, and Bottom Quick-Structure Dock + Cursor Swatch Pill.
+        String dockTooltip = null;
+        int dockTooltipX = mouseX;
+        int dockTooltipY = mouseY;
+        boolean dockTooltipLeft = false;
+
+        String tTop = renderTopCommandBar(guiGraphics, playerDimId, playerInfo, frameStats, mouseX, mouseY);
+        if (tTop != null) {
+            dockTooltip = tTop;
+            dockTooltipY = TOP_BAR_Y + TOP_BAR_H + 5;
         }
 
-        // 4. Bottom-left cursor coordinates + quart-cached biome pill & hover tooltips.
+        String tLeft = renderLeftToolRail(guiGraphics, mouseX, mouseY);
+        if (tLeft != null) {
+            dockTooltip = tLeft;
+            dockTooltipX = RAIL_X + RAIL_BTN + 6;
+            dockTooltipY = mouseY - 8;
+        }
+
+        if (this.drawerSlideAnim > 0.01f) {
+            renderSideDrawer(guiGraphics, dimId, viewDimKey, mouseX, mouseY);
+        }
+
+        String tRight = renderRightLayerAndZoomDock(guiGraphics, dimId, mouseX, mouseY);
+        if (tRight != null) {
+            dockTooltip = tRight;
+            dockTooltipX = this.width - RULER_THICKNESS - RIGHT_BTN - 12;
+            dockTooltipY = mouseY - 8;
+            dockTooltipLeft = true;
+        }
+
+        // Bottom cursor biome pill & quick-structure bar
         int cursorBlockX = this.camera.screenToBlockX(mouseX, this.width);
         int cursorBlockZ = this.camera.screenToBlockZ(mouseY, this.height);
         int cursorQx = cursorBlockX >> 2;
@@ -539,22 +744,41 @@ public final class WorldMapScreen extends Screen {
             this.cachedCursorQx = cursorQx;
             this.cachedCursorQz = cursorQz;
             this.cachedCursorBiome = this.bridge.sampleBiomeName(dimId, cursorBlockX, cursorBlockZ);
+            this.cachedCursorSwatch = this.cachedCursorBiome
+                    .map(BiomeCatalog::colorForId)
+                    .orElse(0xFF475569);
         }
-        renderBottomCursorPill(guiGraphics, cursorBlockX, cursorBlockZ, this.cachedCursorBiome);
+        String tBottom = renderBottomStructureDock(guiGraphics, dimId, mouseX, mouseY);
+        if (tBottom != null) {
+            dockTooltip = tBottom;
+            dockTooltipY = this.bottomDockY - 22;
+        }
+        renderBottomCursorPill(guiGraphics, cursorBlockX, cursorBlockZ);
 
-        if (hovered != null && !this.ctxMenuOpen && !pointerOverUi) {
-            renderMarkerTooltip(guiGraphics, hovered, px, pz, mouseX, mouseY);
+        // 5. Tooltips & Toasts
+        if (dockTooltip != null && !this.ctxMenuOpen && !this.wpDialogOpen && !this.structWarnOpen) {
+            int tw = this.font.width(dockTooltip) + 12;
+            int tx = dockTooltipLeft ? (dockTooltipX - tw) : Math.min(this.width - tw - 6, dockTooltipX);
+            tx = Math.max(6, tx);
+            int ty = Math.max(RULER_THICKNESS + 4, Math.min(this.height - 24, dockTooltipY));
+            drawElevatedGlass(guiGraphics, tx, ty, tw, 17, COL_PANEL_BG, COL_BORDER_ACTIVE);
+            guiGraphics.text(this.font, dockTooltip, tx + 6, ty + 5, COL_TEXT_PRIMARY, true);
+        } else if (hovered != null && !this.ctxMenuOpen && !pointerOverUi) {
+            double refX = (dimId == playerDimId) ? px : this.camera.centerX();
+            double refZ = (dimId == playerDimId) ? pz : this.camera.centerZ();
+            renderMarkerTooltip(guiGraphics, hovered, refX, refZ, mouseX, mouseY);
         }
 
         if (!this.statusToast.isEmpty() && now < this.statusToastUntilNanos) {
-            int tw = this.font.width(this.statusToast) + 16;
+            int tw = this.font.width(this.statusToast) + 18;
             int tx = (this.width - tw) / 2;
-            int ty = this.height - 34;
-            drawGlassBox(guiGraphics, tx, ty, tw, 20, COL_PANEL_BG, COL_BORDER_ACTIVE);
-            guiGraphics.text(this.font, this.statusToast, tx + 8, ty + 6, COL_TEXT_PRIMARY, true);
+            int ty = TOP_BAR_Y + TOP_BAR_H + 8;
+            drawElevatedGlass(guiGraphics, tx, ty, tw, 20, COL_PANEL_BG, COL_EMERALD);
+            guiGraphics.fill(tx + 1, ty + 1, tx + 3, ty + 19, COL_EMERALD);
+            guiGraphics.text(this.font, this.statusToast, tx + 10, ty + 6, COL_TEXT_PRIMARY, true);
         }
 
-        // 5. Right-click context menu, Waypoint modal, or Structure prediction warning modal.
+        // 6. Modals & Context Menu
         if (this.ctxMenuOpen && !this.wpDialogOpen && !this.structWarnOpen) {
             renderContextMenu(guiGraphics, mouseX, mouseY);
         }
@@ -565,8 +789,539 @@ public final class WorldMapScreen extends Screen {
             renderStructWarnModal(guiGraphics, mouseX, mouseY);
         }
 
-        // Render active EditBox (searchBox or wpNameBox) on top of its frame.
         super.extractRenderState(guiGraphics);
+    }
+
+    private void renderEdgeVignette(GuiGraphicsExtractor guiGraphics) {
+        guiGraphics.fillGradient(0, 0, this.width, 34, 0x5004060A, 0x0004060A);
+        guiGraphics.fillGradient(0, this.height - 42, this.width, this.height, 0x0004060A, 0x6404060A);
+    }
+
+    private void renderCoordinateRulers(GuiGraphicsExtractor guiGraphics) {
+        double bpp = this.camera.blocksPerPixel();
+        int step = RULER_STEPS[RULER_STEPS.length - 1];
+        for (int candidate : RULER_STEPS) {
+            if (candidate / bpp >= 68.0) {
+                step = candidate;
+                break;
+            }
+        }
+
+        // Top X-axis strip & Left Z-axis strip
+        guiGraphics.fill(0, 0, this.width, RULER_THICKNESS, 0xCC090C11);
+        guiGraphics.fill(0, RULER_THICKNESS, RULER_THICKNESS, this.height, 0xCC090C11);
+        guiGraphics.fill(0, RULER_THICKNESS, this.width, RULER_THICKNESS + 1, 0x66242E3D);
+        guiGraphics.fill(RULER_THICKNESS, RULER_THICKNESS, RULER_THICKNESS + 1, this.height, 0x66242E3D);
+
+        double halfW = this.width * 0.5;
+        double halfH = this.height * 0.5;
+        int minX = this.camera.screenToBlockX(RULER_THICKNESS, this.width);
+        int maxX = this.camera.screenToBlockX(this.width, this.width);
+        long firstX = Math.floorDiv((long) minX, step) * step;
+
+        for (long wx = firstX; wx <= maxX; wx += step) {
+            int sx = (int) Math.round(halfW + (wx - this.camera.centerX()) / bpp);
+            if (sx < RULER_THICKNESS + 4 || sx > this.width - 8) {
+                continue;
+            }
+            boolean isZero = wx == 0L;
+            guiGraphics.fill(sx, RULER_THICKNESS - 4, sx + 1, RULER_THICKNESS,
+                    isZero ? COL_EMERALD : COL_BORDER_ACTIVE);
+            if (isZero) {
+                guiGraphics.fill(sx, RULER_THICKNESS + 1, sx + 1, this.height, 0x2422C55E);
+            }
+            String label = isZero ? "X →" : formatRulerNumber(wx);
+            int lw = this.font.width(label);
+            guiGraphics.text(this.font, label, sx - lw / 2, 3,
+                    isZero ? COL_EMERALD : COL_TEXT_SECONDARY, false);
+        }
+
+        int minZ = this.camera.screenToBlockZ(RULER_THICKNESS, this.height);
+        int maxZ = this.camera.screenToBlockZ(this.height, this.height);
+        long firstZ = Math.floorDiv((long) minZ, step) * step;
+        for (long wz = firstZ; wz <= maxZ; wz += step) {
+            int sy = (int) Math.round(halfH + (wz - this.camera.centerZ()) / bpp);
+            if (sy < RULER_THICKNESS + 6 || sy > this.height - 8) {
+                continue;
+            }
+            boolean isZero = wz == 0L;
+            guiGraphics.fill(RULER_THICKNESS - 4, sy, RULER_THICKNESS, sy + 1,
+                    isZero ? COL_EMERALD : COL_BORDER_ACTIVE);
+            if (isZero) {
+                guiGraphics.fill(RULER_THICKNESS + 1, sy, this.width, sy + 1, 0x2422C55E);
+            } else {
+                // Minor tick mark
+                guiGraphics.fill(RULER_THICKNESS - 2, sy, RULER_THICKNESS, sy + 1, 0x88475569);
+            }
+        }
+        guiGraphics.text(this.font, "Z", 4, this.height / 2 - 4, COL_TEXT_SECONDARY, false);
+    }
+
+    private static String formatRulerNumber(long val) {
+        if (Math.abs(val) >= 1_000_000L && val % 100_000L == 0L) {
+            return String.format(Locale.ROOT, "%.1fM", val / 1_000_000.0);
+        }
+        if (Math.abs(val) >= 10_000L && val % 1_000L == 0L) {
+            return (val / 1_000L) + "k";
+        }
+        return Long.toString(val);
+    }
+
+    private void renderTargetRadarPulse(GuiGraphicsExtractor guiGraphics, long nowNanos) {
+        float progress = (float) (nowNanos - this.pulseStartNanos) / PULSE_DURATION_NANOS;
+        if (progress < 0.0f || progress >= 1.0f) {
+            return;
+        }
+        double bpp = this.camera.blocksPerPixel();
+        int sx = (int) Math.round(this.width * 0.5 + (this.pulseWorldX - this.camera.centerX()) / bpp);
+        int sy = (int) Math.round(this.height * 0.5 + (this.pulseWorldZ - this.camera.centerZ()) / bpp);
+        if (sx < -64 || sx > this.width + 64 || sy < -64 || sy > this.height + 64) {
+            return;
+        }
+
+        for (int ring = 0; ring < 2; ring++) {
+            float t = (progress * 1.4f - ring * 0.28f);
+            if (t <= 0.0f || t >= 1.0f) {
+                continue;
+            }
+            float ease = 1.0f - (1.0f - t) * (1.0f - t);
+            int radius = Math.round(8 + ease * 26);
+            int alpha = Math.round((1.0f - t) * 210.0f);
+            int col = (alpha << 24) | (this.pulseColor & 0x00FFFFFF);
+            drawHollowRect(guiGraphics, sx - radius, sy - radius, radius * 2 + 1, radius * 2 + 1, col);
+        }
+    }
+
+    private void triggerTargetPulse(int worldX, int worldZ, int dimId, int color) {
+        this.pulseWorldX = worldX;
+        this.pulseWorldZ = worldZ;
+        this.pulseDimId = dimId;
+        this.pulseColor = color;
+        this.pulseStartNanos = System.nanoTime();
+        this.pulseUntilNanos = this.pulseStartNanos + PULSE_DURATION_NANOS;
+    }
+
+    private String renderTopCommandBar(
+            GuiGraphicsExtractor guiGraphics,
+            int playerDimId,
+            PlayerInfo info,
+            CacheStats stats,
+            int mouseX,
+            int mouseY
+    ) {
+        String hoveredTip = null;
+
+        // 1. Seed Pill (click to copy)
+        String seedText = this.activeSeed.isPresent()
+                ? (Component.translatable("screen.rustmap.seed_label").getString()
+                        + ": " + this.activeSeed.getAsLong())
+                : Component.translatable("screen.rustmap.no_seed_toast").getString();
+        if (this.font.width(seedText) > 165) {
+            seedText = this.font.plainSubstrByWidth(seedText, 159) + "..";
+        }
+        boolean seedHover = isInside(mouseX, mouseY, this.seedPillX, TOP_BAR_Y, this.seedPillW, TOP_BAR_H);
+        drawElevatedGlass(
+                guiGraphics,
+                this.seedPillX,
+                TOP_BAR_Y,
+                this.seedPillW,
+                TOP_BAR_H,
+                seedHover ? COL_BTN_HOVER : COL_PANEL_BG,
+                seedHover ? COL_EMERALD : COL_BORDER
+        );
+        guiGraphics.text(
+                this.font,
+                seedText,
+                this.seedPillX + 7,
+                TOP_BAR_Y + 7,
+                seedHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
+                true
+        );
+
+        // 2. 3-Dimension Switcher ([Overworld] [Nether] [The End])
+        int dimGroupW = 22 * 3 + 4;
+        drawElevatedGlass(guiGraphics, this.dimBarX, TOP_BAR_Y, dimGroupW, TOP_BAR_H, COL_PANEL_BG, COL_BORDER);
+        String[] dimTipKeys = {
+                "screen.rustmap.dim_overworld",
+                "screen.rustmap.dim_nether",
+                "screen.rustmap.dim_end"
+        };
+        for (int d = 0; d < 3; d++) {
+            int dx = this.dimBarX + 2 + d * 22;
+            int dy = TOP_BAR_Y + 2;
+            boolean active = this.viewDimId == d;
+            boolean hov = isInside(mouseX, mouseY, dx, dy, 20, 18);
+            if (active) {
+                guiGraphics.fill(dx, dy, dx + 20, dy + 18, COL_EMERALD_DARK);
+                drawHollowRect(guiGraphics, dx, dy, 20, 18, COL_EMERALD);
+            } else if (hov) {
+                guiGraphics.fill(dx, dy, dx + 20, dy + 18, COL_BTN_HOVER);
+            }
+            drawScaledItem(guiGraphics, DIM_ICONS[d], dx + 4, dy + 3, 0.75f);
+            if (d == playerDimId) {
+                guiGraphics.fill(dx + 15, dy + 2, dx + 18, dy + 5, COL_TEXT_PRIMARY);
+            }
+            if (hov) {
+                hoveredTip = Component.translatable(dimTipKeys[d]).getString();
+            }
+        }
+
+        // 3. Inline X / Z / Go! + Center on Player (if window wide enough)
+        if (this.coordXBox != null && this.coordXBox.isVisible()) {
+            boolean xFoc = this.coordXBox.isFocused();
+            boolean zFoc = this.coordZBox != null && this.coordZBox.isFocused();
+            drawElevatedGlass(
+                    guiGraphics,
+                    this.coordBarX,
+                    TOP_BAR_Y,
+                    this.coordBarW,
+                    TOP_BAR_H,
+                    COL_INPUT_BG,
+                    (xFoc || zFoc) ? COL_EMERALD : COL_BORDER
+            );
+            guiGraphics.text(this.font, "X", this.coordBarX + 6, TOP_BAR_Y + 7, COL_TEXT_SECONDARY, false);
+            guiGraphics.fill(this.coordBarX + 63, TOP_BAR_Y + 4, this.coordBarX + 64, TOP_BAR_Y + TOP_BAR_H - 4,
+                    COL_BORDER);
+            guiGraphics.text(this.font, "Z", this.coordBarX + 68, TOP_BAR_Y + 7, COL_TEXT_SECONDARY, false);
+
+            // Emerald "Go!" button
+            boolean goHover = isInside(mouseX, mouseY, this.goBtnX, TOP_BAR_Y, this.goBtnW, TOP_BAR_H);
+            drawElevatedGlass(
+                    guiGraphics,
+                    this.goBtnX,
+                    TOP_BAR_Y,
+                    this.goBtnW,
+                    TOP_BAR_H,
+                    goHover ? COL_EMERALD_HOVER : COL_EMERALD_DARK,
+                    COL_EMERALD
+            );
+            Component goLabel = Component.translatable("screen.rustmap.go");
+            guiGraphics.text(
+                    this.font,
+                    goLabel,
+                    this.goBtnX + (this.goBtnW - this.font.width(goLabel)) / 2,
+                    TOP_BAR_Y + 7,
+                    COL_TEXT_PRIMARY,
+                    true
+            );
+
+            // Crosshair Center-on-Player button
+            boolean cHover = isInside(mouseX, mouseY, this.centerBtnX, TOP_BAR_Y, TOP_BAR_H, TOP_BAR_H);
+            drawElevatedGlass(
+                    guiGraphics,
+                    this.centerBtnX,
+                    TOP_BAR_Y,
+                    TOP_BAR_H,
+                    TOP_BAR_H,
+                    cHover ? COL_BTN_HOVER : COL_PANEL_BG,
+                    cHover ? COL_EMERALD : COL_BORDER
+            );
+            drawCrosshairIcon(guiGraphics, this.centerBtnX + TOP_BAR_H / 2, TOP_BAR_Y + TOP_BAR_H / 2,
+                    cHover ? COL_EMERALD : COL_TEXT_PRIMARY);
+            if (cHover) {
+                hoveredTip = Component.translatable("screen.rustmap.center_player").getString();
+            }
+        }
+
+        // 4. Optional Top-Right Telemetry Pill
+        this.infoPillW = 0;
+        if (this.config.showDetails) {
+            int pending = this.extractor.pendingCount();
+            String modeTag = this.config.showTerrainView ? "Terrain" : "Biome";
+            String telemetry = String.format(
+                    Locale.ROOT,
+                    "%s  •  %d, %d, %d  •  %d ch (+%d)  •  %d tiles  •  %.1f b/px",
+                    modeTag,
+                    info.blockX(),
+                    info.blockY(),
+                    info.blockZ(),
+                    stats.cachedChunks(),
+                    pending,
+                    stats.cachedTiles(),
+                    this.camera.blocksPerPixel()
+            );
+            int tw = this.font.width(telemetry) + 16;
+            int tx = this.width - tw - 10;
+            int leftClear = (this.coordXBox != null && this.coordXBox.isVisible())
+                    ? (this.centerBtnX + TOP_BAR_H + 8)
+                    : (this.dimBarX + dimGroupW + 8);
+            if (tx > leftClear) {
+                this.infoPillX = tx;
+                this.infoPillW = tw;
+                drawElevatedGlass(guiGraphics, tx, TOP_BAR_Y, tw, TOP_BAR_H, COL_PANEL_BG, COL_BORDER);
+                guiGraphics.text(this.font,
+                        telemetry, tx + 8, TOP_BAR_Y + 7, COL_TEXT_SECONDARY, true);
+            }
+        }
+
+        return hoveredTip;
+    }
+
+    private static void drawCrosshairIcon(GuiGraphicsExtractor g, int cx, int cy, int col) {
+        drawHollowRect(g, cx - 4, cy - 4, 9, 9, col);
+        g.fill(cx, cy - 6, cx + 1, cy - 3, col);
+        g.fill(cx, cy + 4, cx + 1, cy + 7, col);
+        g.fill(cx - 6, cy, cx - 3, cy + 1, col);
+        g.fill(cx + 4, cy, cx + 7, cy + 1, col);
+        g.fill(cx, cy, cx + 1, cy + 1, col);
+    }
+
+    private String renderLeftToolRail(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY) {
+        ItemStack[] icons = {ICON_STRUCTS_TAB, ICON_BIOMES_TAB, ICON_POINTS_TAB, ICON_SETTINGS};
+        String[] tipKeys = {
+                "screen.rustmap.tab_structures",
+                "screen.rustmap.tab_biomes",
+                "screen.rustmap.tab_waypoints",
+                "screen.rustmap.settings"
+        };
+        String hoveredTip = null;
+
+        for (int i = 0; i < 4; i++) {
+            int by = RAIL_Y + i * (RAIL_BTN + RAIL_GAP);
+            boolean active = i < 3 && this.drawerOpen && this.activeTab == i;
+            boolean hov = isInside(mouseX, mouseY, RAIL_X, by, RAIL_BTN, RAIL_BTN);
+            drawDockIconButton(guiGraphics, RAIL_X, by, RAIL_BTN, icons[i], active, hov);
+            if (hov) {
+                hoveredTip = Component.translatable(tipKeys[i]).getString();
+            }
+        }
+        return hoveredTip;
+    }
+
+    private int rightDockX() {
+        return this.width - 10 - RIGHT_BTN;
+    }
+
+    private String renderRightLayerAndZoomDock(
+            GuiGraphicsExtractor guiGraphics,
+            int dimId,
+            int mouseX,
+            int mouseY
+    ) {
+        int rx = rightDockX();
+        int y = RAIL_Y;
+        String hoveredTip = null;
+
+        // 0: Terrain View <-> Classic Biome Palette (T)
+        boolean hov0 = isInside(mouseX, mouseY, rx, y, RIGHT_BTN, RIGHT_BTN);
+        drawDockIconButton(guiGraphics, rx, y, RIGHT_BTN, ICON_TERRAIN, this.config.showTerrainView, hov0);
+        if (hov0) {
+            hoveredTip = Component.translatable(
+                    this.config.showTerrainView
+                            ? "screen.rustmap.terrain_view"
+                            : "screen.rustmap.biome_view"
+            ).getString();
+        }
+        y += RIGHT_BTN + RIGHT_GAP;
+
+        // 1: Real Explored Chunks Overlay (C)
+        boolean hov1 = isInside(mouseX, mouseY, rx, y, RIGHT_BTN, RIGHT_BTN);
+        drawDockIconButton(guiGraphics, rx, y, RIGHT_BTN, ICON_CHUNKS, this.config.showRealChunks, hov1);
+        if (hov1) {
+            hoveredTip = Component.translatable("screen.rustmap.real_chunks_layer").getString();
+        }
+        y += RIGHT_BTN + RIGHT_GAP;
+
+        // 2: Chunk & Region Grid (G)
+        boolean hov2 = isInside(mouseX, mouseY, rx, y, RIGHT_BTN, RIGHT_BTN);
+        drawDockIconButton(guiGraphics, rx, y, RIGHT_BTN, ICON_GRID, this.config.showChunkGrid, hov2);
+        if (hov2) {
+            hoveredTip = Component.translatable("screen.rustmap.chunk_grid").getString();
+        }
+        y += RIGHT_BTN + RIGHT_GAP;
+
+        // 3: Slime Chunks (Overworld only)
+        if (dimId == 0) {
+            boolean hovSlime = isInside(mouseX, mouseY, rx, y, RIGHT_BTN, RIGHT_BTN);
+            drawDockIconButton(guiGraphics, rx, y, RIGHT_BTN, ICON_SLIME, this.config.showSlimeChunks, hovSlime);
+            if (hovSlime) {
+                hoveredTip = Component.translatable("screen.rustmap.slime_chunks").getString();
+            }
+            y += RIGHT_BTN + RIGHT_GAP;
+        }
+
+        // 4: World Spawn
+        boolean hovSpawn = isInside(mouseX, mouseY, rx, y, RIGHT_BTN, RIGHT_BTN);
+        drawDockIconButton(guiGraphics, rx, y, RIGHT_BTN, ICON_SPAWN, this.config.showSpawn, hovSpawn);
+        if (hovSpawn) {
+            hoveredTip = Component.translatable("screen.rustmap.world_spawn").getString();
+        }
+        y += RIGHT_BTN + RIGHT_GAP;
+
+        // 5: Death Points
+        boolean hovDeaths = isInside(mouseX, mouseY, rx, y, RIGHT_BTN, RIGHT_BTN);
+        drawDockIconButton(guiGraphics, rx, y, RIGHT_BTN, ICON_DEATH, this.config.showDeaths, hovDeaths);
+        if (hovDeaths) {
+            hoveredTip = Component.translatable("screen.rustmap.death_points").getString();
+        }
+        y += RIGHT_BTN + RIGHT_GAP;
+
+        // 6: Telemetry HUD (I)
+        boolean hovInfo = isInside(mouseX, mouseY, rx, y, RIGHT_BTN, RIGHT_BTN);
+        drawDockIconButton(guiGraphics, rx, y, RIGHT_BTN, ICON_INFO, this.config.showDetails, hovInfo);
+        if (hovInfo) {
+            hoveredTip = Component.translatable("screen.rustmap.telemetry_toggle").getString();
+        }
+
+        // Bottom-right Zoom [+] / [-] buttons
+        int zoomInY = this.height - 10 - RIGHT_BTN * 2 - 3;
+        int zoomOutY = this.height - 10 - RIGHT_BTN;
+        if (zoomInY > y + RIGHT_BTN + 8) {
+            boolean zInHov = isInside(mouseX, mouseY, rx, zoomInY, RIGHT_BTN, RIGHT_BTN);
+            drawElevatedGlass(guiGraphics, rx, zoomInY, RIGHT_BTN, RIGHT_BTN,
+                    zInHov ? COL_BTN_HOVER : COL_PANEL_BG, zInHov ? COL_EMERALD : COL_BORDER);
+            guiGraphics.text(this.font, "+", rx + (RIGHT_BTN - this.font.width("+")) / 2,
+                    zoomInY + 8, zInHov ? COL_EMERALD : COL_TEXT_PRIMARY, true);
+            if (zInHov) {
+                hoveredTip = Component.translatable("screen.rustmap.zoom_in").getString();
+            }
+
+            boolean zOutHov = isInside(mouseX, mouseY, rx, zoomOutY, RIGHT_BTN, RIGHT_BTN);
+            drawElevatedGlass(guiGraphics, rx, zoomOutY, RIGHT_BTN, RIGHT_BTN,
+                    zOutHov ? COL_BTN_HOVER : COL_PANEL_BG, zOutHov ? COL_EMERALD : COL_BORDER);
+            guiGraphics.text(this.font, "−", rx + (RIGHT_BTN - this.font.width("−")) / 2,
+                    zoomOutY + 8, zOutHov ? COL_EMERALD : COL_TEXT_PRIMARY, true);
+            if (zOutHov) {
+                hoveredTip = Component.translatable("screen.rustmap.zoom_out").getString();
+            }
+        }
+
+        return hoveredTip;
+    }
+
+    private static void drawDockIconButton(
+            GuiGraphicsExtractor guiGraphics,
+            int x,
+            int y,
+            int size,
+            ItemStack icon,
+            boolean active,
+            boolean hovered
+    ) {
+        int bg = active ? COL_EMERALD_DARK : (hovered ? COL_BTN_HOVER : COL_PANEL_BG);
+        int border = active ? COL_EMERALD : (hovered ? COL_BORDER_ACTIVE : COL_BORDER);
+        if (active) {
+            guiGraphics.fill(x - 1, y - 1, x + size + 1, y + size + 1, COL_EMERALD_GLOW);
+        }
+        drawElevatedGlass(guiGraphics, x, y, size, size, bg, border);
+        drawScaledItem(guiGraphics, icon, x + (size - 12) / 2, y + (size - 12) / 2, 0.75f);
+    }
+
+    private void computeBottomDockLayout(int dimId) {
+        int[] kinds = StructurePin.kindsForDimension(dimId);
+        int maxAvailW = Math.max(140, this.width - 108);
+        int step = BOTTOM_TILE + BOTTOM_GAP;
+        int fullW = kinds.length * step - BOTTOM_GAP + 10;
+        if (fullW <= maxAvailW) {
+            this.bottomDockHasPaging = false;
+            this.bottomDockVisibleCount = kinds.length;
+            this.bottomDockScroll = 0;
+            this.bottomDockW = fullW;
+        } else {
+            this.bottomDockHasPaging = true;
+            int innerAvail = maxAvailW - 42;
+            this.bottomDockVisibleCount = Math.max(3, (innerAvail + BOTTOM_GAP) / step);
+            int maxScroll = Math.max(0, kinds.length - this.bottomDockVisibleCount);
+            this.bottomDockScroll = Math.max(0, Math.min(this.bottomDockScroll, maxScroll));
+            this.bottomDockW = this.bottomDockVisibleCount * step - BOTTOM_GAP + 42;
+        }
+        this.bottomDockX = (this.width - this.bottomDockW) / 2;
+        this.bottomDockY = this.height - 10 - (BOTTOM_TILE + 6);
+    }
+
+    private String renderBottomStructureDock(
+            GuiGraphicsExtractor guiGraphics,
+            int dimId,
+            int mouseX,
+            int mouseY
+    ) {
+        int[] kinds = StructurePin.kindsForDimension(dimId);
+        if (kinds.length == 0) {
+            return null;
+        }
+        int dockH = BOTTOM_TILE + 6;
+        drawElevatedGlass(
+                guiGraphics,
+                this.bottomDockX,
+                this.bottomDockY,
+                this.bottomDockW,
+                dockH,
+                COL_PANEL_BG,
+                COL_BORDER
+        );
+
+        int tileStartX = this.bottomDockX + 5;
+        if (this.bottomDockHasPaging) {
+            boolean canLeft = this.bottomDockScroll > 0;
+            boolean hovL = isInside(mouseX, mouseY, this.bottomDockX + 3, this.bottomDockY + 3, 14, BOTTOM_TILE);
+            guiGraphics.text(this.font, "‹", this.bottomDockX + 8, this.bottomDockY + 9,
+                    canLeft ? (hovL ? COL_EMERALD : COL_TEXT_PRIMARY) : COL_SWITCH_OFF, true);
+
+            int rightArrX = this.bottomDockX + this.bottomDockW - 17;
+            boolean canRight = this.bottomDockScroll + this.bottomDockVisibleCount < kinds.length;
+            boolean hovR = isInside(mouseX, mouseY, rightArrX, this.bottomDockY + 3, 14, BOTTOM_TILE);
+            guiGraphics.text(this.font, "›", rightArrX + 5, this.bottomDockY + 9,
+                    canRight ? (hovR ? COL_EMERALD : COL_TEXT_PRIMARY) : COL_SWITCH_OFF, true);
+            tileStartX = this.bottomDockX + 21;
+        }
+
+        String hoveredTip = null;
+        int step = BOTTOM_TILE + BOTTOM_GAP;
+        int end = Math.min(kinds.length, this.bottomDockScroll + this.bottomDockVisibleCount);
+        for (int i = this.bottomDockScroll; i < end; i++) {
+            int kind = kinds[i];
+            int tx = tileStartX + (i - this.bottomDockScroll) * step;
+            int ty = this.bottomDockY + 3;
+            boolean enabled = this.config.enableStructurePrediction
+                    && (this.config.structureMask & StructurePin.bit(kind)) != 0;
+            boolean hov = isInside(mouseX, mouseY, tx, ty, BOTTOM_TILE, BOTTOM_TILE);
+            int accent = StructurePin.accentColor(kind);
+
+            int bg = enabled ? 0xD815241D : (hov ? COL_BTN_HOVER : COL_BTN_BG);
+            int border = enabled ? COL_EMERALD : (hov ? accent : COL_BORDER);
+            drawGlassBox(guiGraphics, tx, ty, BOTTOM_TILE, BOTTOM_TILE, bg, border);
+            if (enabled) {
+                guiGraphics.fill(tx + 3, ty + BOTTOM_TILE - 2, tx + BOTTOM_TILE - 3, ty + BOTTOM_TILE - 1,
+                        COL_EMERALD);
+            }
+            drawScaledItem(guiGraphics, STRUCTURE_ICONS[kind], tx + 5, ty + 5, 0.75f);
+
+            if (hov) {
+                String name = Component.translatable(StructurePin.translationKey(kind)).getString();
+                if (!this.config.enableStructurePrediction) {
+                    name = name + "  •  "
+                            + Component.translatable("screen.rustmap.click_enable_structs").getString();
+                }
+                hoveredTip = name;
+            }
+        }
+        return hoveredTip;
+    }
+
+    private void renderBottomCursorPill(
+            GuiGraphicsExtractor guiGraphics,
+            int cursorX,
+            int cursorZ
+    ) {
+        String biomeDisplay = this.cachedCursorBiome
+                .map(WorldMapScreen::formatBiomeName)
+                .orElse("No seed");
+        String coordsPart = String.format(Locale.ROOT, "X: %d   Z: %d", cursorX, cursorZ);
+        int coordsW = this.font.width(coordsPart);
+        int biomeW = this.font.width(biomeDisplay);
+        int pillW = coordsW + 24 + biomeW + 14;
+        int px = (this.width - pillW) / 2;
+        int py = this.bottomDockY - 22;
+
+        drawElevatedGlass(guiGraphics, px, py, pillW, 18, COL_PANEL_BG, COL_BORDER);
+        guiGraphics.text(this.font, coordsPart, px + 7, py + 5, COL_TEXT_PRIMARY, true);
+
+        // Live colored biome swatch square `■` (MinecraftSearch style)
+        int swX = px + 7 + coordsW + 8;
+        int swY = py + 5;
+        guiGraphics.fill(swX - 1, swY - 1, swX + 8, swY + 8, COL_BORDER_ACTIVE);
+        guiGraphics.fill(swX, swY, swX + 7, swY + 7, this.cachedCursorSwatch);
+        guiGraphics.text(this.font, biomeDisplay, swX + 11, py + 5, COL_TEXT_SECONDARY, true);
     }
 
     private HoveredMarker renderStructureIcons(
@@ -608,8 +1363,6 @@ public final class WorldMapScreen extends Screen {
                 this.lastStructMaxZ = viewMaxZ + padZ;
             }
             this.lastStructQueryNanos = nowNanos;
-            // Non-blocking (< 0.05 ms): returns already-cached pins immediately and queues any
-            // missing regions on Rust's background rayon structure worker.
             this.cachedStructures = this.bridge.findStructures(
                     dimId,
                     this.lastStructMinX,
@@ -640,9 +1393,10 @@ public final class WorldMapScreen extends Screen {
             ItemStack icon = (kind >= 0 && kind < STRUCTURE_ICONS.length)
                     ? STRUCTURE_ICONS[kind]
                     : ICON_SPAWN;
-            drawMapIconBadge(guiGraphics, icon, sx, sy, accent);
+            boolean isHov = !pointerOverUi && Math.abs(mouseX - sx) <= 9 && Math.abs(mouseY - sy) <= 9;
+            drawMapIconBadge(guiGraphics, icon, sx, sy, accent, isHov);
 
-            if (!pointerOverUi && Math.abs(mouseX - sx) <= 9 && Math.abs(mouseY - sy) <= 9) {
+            if (isHov) {
                 String name = formatStructureTitle(pin);
                 hovered = new HoveredMarker(
                         name, pin.blockX(), pin.startY(), pin.hasStartY(), pin.blockZ(), accent);
@@ -693,6 +1447,7 @@ public final class WorldMapScreen extends Screen {
         if (sx < -16 || sx > this.width + 16 || sy < -16 || sy > this.height + 16) {
             return null;
         }
+        guiGraphics.fill(sx - 7, sy - 7, sx + 8, sy + 8, COL_SHADOW);
         guiGraphics.fill(sx - 6, sy - 6, sx + 7, sy + 7, 0xFF0B0D12);
         guiGraphics.fill(sx - 5, sy - 5, sx + 6, sy + 6, this.foundBiomeColor);
         guiGraphics.fill(sx - 2, sy - 2, sx + 3, sy + 3, 0xFFFFFFFF);
@@ -737,8 +1492,9 @@ public final class WorldMapScreen extends Screen {
         if (sx < -16 || sx > this.width + 16 || sy < -16 || sy > this.height + 16) {
             return null;
         }
-        drawMapIconBadge(guiGraphics, ICON_SPAWN, sx, sy, COL_SPAWN_ACCENT);
-        if (!pointerOverUi && Math.abs(mouseX - sx) <= 9 && Math.abs(mouseY - sy) <= 9) {
+        boolean isHov = !pointerOverUi && Math.abs(mouseX - sx) <= 9 && Math.abs(mouseY - sy) <= 9;
+        drawMapIconBadge(guiGraphics, ICON_SPAWN, sx, sy, COL_SPAWN_ACCENT, isHov);
+        if (isHov) {
             return HoveredMarker.surface(
                     Component.translatable("screen.rustmap.world_spawn").getString(),
                     spawnX,
@@ -771,8 +1527,9 @@ public final class WorldMapScreen extends Screen {
             if (sx < -16 || sx > this.width + 16 || sy < -16 || sy > this.height + 16) {
                 continue;
             }
-            drawMapIconBadge(guiGraphics, ICON_DEATH, sx, sy, COL_DEATH_ACCENT);
-            if (!pointerOverUi && Math.abs(mouseX - sx) <= 9 && Math.abs(mouseY - sy) <= 9) {
+            boolean isHov = !pointerOverUi && Math.abs(mouseX - sx) <= 9 && Math.abs(mouseY - sy) <= 9;
+            drawMapIconBadge(guiGraphics, ICON_DEATH, sx, sy, COL_DEATH_ACCENT, isHov);
+            if (isHov) {
                 String label = Component.translatable("screen.rustmap.death_point").getString();
                 if (i > 0) {
                     label = label + " #" + (i + 1);
@@ -804,13 +1561,13 @@ public final class WorldMapScreen extends Screen {
             if (sx < -24 || sx > this.width + 24 || sy < -24 || sy > this.height + 24) {
                 continue;
             }
-            drawMapIconBadge(guiGraphics, wp.iconStack(), sx, sy, wp.color());
-            // Compact label pill underneath waypoint badge
+            boolean isHov = !pointerOverUi && Math.abs(mouseX - sx) <= 10 && Math.abs(mouseY - sy) <= 10;
+            drawMapIconBadge(guiGraphics, wp.iconStack(), sx, sy, wp.color(), isHov);
             int lw = this.font.width(wp.name()) + 6;
             guiGraphics.fill(sx - lw / 2, sy + 10, sx + lw / 2, sy + 21, 0xCC0B0D12);
             guiGraphics.text(this.font, wp.name(), sx - lw / 2 + 3, sy + 12, COL_TEXT_PRIMARY, false);
 
-            if (!pointerOverUi && Math.abs(mouseX - sx) <= 10 && Math.abs(mouseY - sy) <= 10) {
+            if (isHov) {
                 hovered = new HoveredMarker(wp.name(), wp.x(), wp.y(), true, wp.z(), wp.color());
             }
         }
@@ -822,11 +1579,19 @@ public final class WorldMapScreen extends Screen {
             ItemStack icon,
             int cx,
             int cy,
-            int accentBorder
+            int accentBorder,
+            boolean hovered
     ) {
-        guiGraphics.fill(cx - 8, cy - 8, cx + 9, cy + 9, accentBorder);
-        guiGraphics.fill(cx - 7, cy - 7, cx + 8, cy + 8, 0xEE0B0D12);
-        drawScaledItem(guiGraphics, icon, cx - 6, cy - 6, 0.75f);
+        int lift = hovered ? 1 : 0;
+        int y = cy - lift;
+        if (hovered) {
+            int halo = (0x55 << 24) | (accentBorder & 0x00FFFFFF);
+            guiGraphics.fill(cx - 10, y - 10, cx + 11, y + 11, halo);
+        }
+        guiGraphics.fill(cx - 8, y - 7, cx + 10, y + 10, COL_SHADOW);
+        guiGraphics.fill(cx - 8, y - 8, cx + 9, y + 9, hovered ? 0xFFFFFFFF : accentBorder);
+        guiGraphics.fill(cx - 7, y - 7, cx + 8, y + 8, 0xF00B0E14);
+        drawScaledItem(guiGraphics, icon, cx - 6, y - 6, 0.75f);
     }
 
     private static void drawScaledItem(
@@ -843,134 +1608,8 @@ public final class WorldMapScreen extends Screen {
         guiGraphics.pose().popMatrix();
     }
 
-    private void renderTopToolbar(
-            GuiGraphicsExtractor guiGraphics,
-            String dimKey,
-            PlayerInfo info,
-            CacheStats stats,
-            int mouseX,
-            int mouseY
-    ) {
-        drawToolbarTab(
-                guiGraphics,
-                this.btnChunksX,
-                TOP_Y,
-                this.btnChunksW,
-                TOP_H,
-                Component.translatable("screen.rustmap.chunks").getString(),
-                this.config.showRealChunks,
-                isInside(mouseX, mouseY, this.btnChunksX, TOP_Y, this.btnChunksW, TOP_H)
-        );
-
-        drawToolbarTab(
-                guiGraphics,
-                this.btnFilterX,
-                TOP_Y,
-                this.btnFilterW,
-                TOP_H,
-                Component.translatable("screen.rustmap.filters").getString()
-                        + (this.drawerOpen ? " ▴" : " ▾"),
-                this.drawerOpen,
-                isInside(mouseX, mouseY, this.btnFilterX, TOP_Y, this.btnFilterW, TOP_H)
-        );
-
-        drawToolbarTab(
-                guiGraphics,
-                this.btnInfoX,
-                TOP_Y,
-                this.btnInfoW,
-                TOP_H,
-                Component.translatable("screen.rustmap.info").getString(),
-                this.config.showDetails,
-                isInside(mouseX, mouseY, this.btnInfoX, TOP_Y, this.btnInfoW, TOP_H)
-        );
-
-        drawToolbarTab(
-                guiGraphics,
-                this.btnSettingsX,
-                TOP_Y,
-                this.btnSettingsW,
-                TOP_H,
-                Component.translatable("screen.rustmap.settings").getString(),
-                false,
-                isInside(mouseX, mouseY, this.btnSettingsX, TOP_Y, this.btnSettingsW, TOP_H)
-        );
-
-        this.infoPillW = 0;
-        if (this.config.showDetails) {
-            int pending = this.extractor.pendingCount();
-            String seedPart = this.activeSeed.isPresent()
-                    ? ("  •  " + Component.translatable("screen.rustmap.seed_label").getString()
-                            + ": " + this.activeSeed.getAsLong())
-                    : "";
-            String telemetry = String.format(
-                    Locale.ROOT,
-                    "%s  •  %d, %d, %d  •  %d ch (+%d)  •  %.1f b/px%s",
-                    dimKey.replace("minecraft:", ""),
-                    info.blockX(),
-                    info.blockY(),
-                    info.blockZ(),
-                    stats.cachedChunks(),
-                    pending,
-                    this.camera.blocksPerPixel(),
-                    seedPart
-            );
-            int tw = this.font.width(telemetry) + 16;
-            int tx = this.width - tw - PAD;
-            if (tx > this.btnSettingsX + this.btnSettingsW + 8) {
-                this.infoPillX = tx;
-                this.infoPillW = tw;
-                boolean infoHover = isInside(mouseX, mouseY, tx, TOP_Y, tw, TOP_H);
-                drawGlassBox(
-                        guiGraphics,
-                        tx,
-                        TOP_Y,
-                        tw,
-                        TOP_H,
-                        infoHover ? COL_BTN_HOVER : COL_PANEL_BG,
-                        infoHover ? COL_BORDER_ACTIVE : COL_BORDER
-                );
-                guiGraphics.text(
-                        this.font,
-                        telemetry,
-                        tx + 8,
-                        TOP_Y + 7,
-                        infoHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
-                        true
-                );
-            }
-        }
-    }
-
-    private void drawToolbarTab(
-            GuiGraphicsExtractor guiGraphics,
-            int x,
-            int y,
-            int w,
-            int h,
-            String text,
-            boolean active,
-            boolean hovered
-    ) {
-        int bg = active ? COL_BTN_ACTIVE : (hovered ? COL_BTN_HOVER : COL_BTN_BG);
-        int border = (active || hovered) ? COL_BORDER_ACTIVE : COL_BORDER;
-        drawGlassBox(guiGraphics, x, y, w, h, bg, border);
-        if (active) {
-            guiGraphics.fill(x + 4, y + h - 2, x + w - 4, y + h - 1, COL_ACCENT);
-        }
-        int tx = x + (w - this.font.width(text)) / 2;
-        guiGraphics.text(
-                this.font,
-                text,
-                tx,
-                y + 7,
-                active ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
-                true
-        );
-    }
-
     private int drawerHeight() {
-        return Math.min(340, Math.max(200, this.height - DRAWER_Y - 38));
+        return Math.min(324, Math.max(180, this.bottomDockY - DRAWER_Y - 28));
     }
 
     private void renderSideDrawer(
@@ -980,66 +1619,57 @@ public final class WorldMapScreen extends Screen {
             int mouseX,
             int mouseY
     ) {
+        int dx = currentDrawerX();
         int drawerH = drawerHeight();
-        drawGlassBox(guiGraphics, DRAWER_X, DRAWER_Y, DRAWER_W, drawerH, COL_PANEL_BG, COL_BORDER);
+        drawElevatedGlass(guiGraphics, dx, DRAWER_Y, DRAWER_W, drawerH, COL_PANEL_BG, COL_BORDER_ACTIVE);
 
-        // 3 Tabs header: Structs | Biomes | Points
-        int tabW = DRAWER_W / 3;
-        Component[] tabLabels = {
-                Component.translatable("screen.rustmap.tab_structures"),
-                Component.translatable("screen.rustmap.tab_biomes"),
-                Component.translatable("screen.rustmap.tab_waypoints")
+        // Header bar with active section title & close [×] button
+        String[] titles = {
+                "screen.rustmap.tab_structures",
+                "screen.rustmap.tab_biomes",
+                "screen.rustmap.tab_waypoints"
         };
-        for (int i = 0; i < 3; i++) {
-            int tx = DRAWER_X + i * tabW;
-            int tw = (i == 2) ? (DRAWER_W - tabW * 2) : tabW;
-            boolean active = this.activeTab == i;
-            boolean hover = isInside(mouseX, mouseY, tx, DRAWER_Y, tw, TAB_H);
-            guiGraphics.fill(
-                    tx + 1,
-                    DRAWER_Y + 1,
-                    tx + tw - (i == 2 ? 1 : 0),
-                    DRAWER_Y + TAB_H,
-                    active ? COL_BTN_ACTIVE : (hover ? COL_BTN_HOVER : COL_PANEL_HEADER)
-            );
-            if (active) {
-                guiGraphics.fill(tx + 4, DRAWER_Y + TAB_H - 2, tx + tw - 4, DRAWER_Y + TAB_H - 1, COL_ACCENT);
-            }
-            guiGraphics.text(
-                    this.font,
-                    tabLabels[i],
-                    tx + (tw - this.font.width(tabLabels[i])) / 2,
-                    DRAWER_Y + 6,
-                    active ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
-                    true
-            );
-        }
-        guiGraphics.fill(DRAWER_X + 1, DRAWER_Y + TAB_H, DRAWER_X + DRAWER_W - 1, DRAWER_Y + TAB_H + 1, COL_BORDER);
+        guiGraphics.fill(dx + 1, DRAWER_Y + 1, dx + DRAWER_W - 1, DRAWER_Y + DRAWER_HEADER_H, COL_PANEL_HEADER);
+        guiGraphics.fill(dx + 1, DRAWER_Y + DRAWER_HEADER_H - 1, dx + 44, DRAWER_Y + DRAWER_HEADER_H, COL_EMERALD);
+        guiGraphics.fill(dx + 44, DRAWER_Y + DRAWER_HEADER_H - 1, dx + DRAWER_W - 1, DRAWER_Y + DRAWER_HEADER_H,
+                COL_BORDER);
+        guiGraphics.text(
+                this.font,
+                Component.translatable(titles[this.activeTab]),
+                dx + 9,
+                DRAWER_Y + 6,
+                COL_TEXT_PRIMARY,
+                true
+        );
+
+        int closeX = dx + DRAWER_W - 18;
+        boolean closeHov = isInside(mouseX, mouseY, closeX, DRAWER_Y + 2, 16, 16);
+        guiGraphics.text(this.font, "×", closeX + 5, DRAWER_Y + 6,
+                closeHov ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, false);
 
         if (this.activeTab == TAB_STRUCTURES) {
-            renderStructuresTab(guiGraphics, dimId, drawerH, mouseX, mouseY);
+            renderStructuresTab(guiGraphics, dx, dimId, drawerH, mouseX, mouseY);
         } else if (this.activeTab == TAB_BIOMES) {
-            renderBiomesTab(guiGraphics, dimId, drawerH, mouseX, mouseY);
+            renderBiomesTab(guiGraphics, dx, dimId, drawerH, mouseX, mouseY);
         } else {
-            renderWaypointsTab(guiGraphics, dimKey, drawerH, mouseX, mouseY);
+            renderWaypointsTab(guiGraphics, dx, dimKey, drawerH, mouseX, mouseY);
         }
     }
 
     private void renderStructuresTab(
             GuiGraphicsExtractor guiGraphics,
+            int dx,
             int dimId,
             int drawerH,
             int mouseX,
             int mouseY
     ) {
-        int topY = DRAWER_Y + TAB_H + 6;
-        int overlayRows = (dimId == 0) ? 4 : 3;
-        int bottomSectionH = overlayRows * ROW_H + 10;
-        int listBottom = DRAWER_Y + drawerH - bottomSectionH;
+        int topY = DRAWER_Y + DRAWER_HEADER_H + 6;
+        int listBottom = DRAWER_Y + drawerH - 6;
 
         if (!this.config.enableStructurePrediction) {
-            int cardH = Math.min(96, Math.max(66, listBottom - topY - 8));
-            drawGlassBox(guiGraphics, DRAWER_X + 6, topY, DRAWER_W - 12, cardH,
+            int cardH = Math.min(104, Math.max(70, listBottom - topY - 4));
+            drawGlassBox(guiGraphics, dx + 6, topY, DRAWER_W - 12, cardH,
                     COL_PANEL_HEADER, COL_BORDER_ACTIVE);
             List<FormattedCharSequence> lines = this.font.split(
                     Component.translatable("screen.rustmap.struct_disabled_hint"),
@@ -1047,106 +1677,88 @@ public final class WorldMapScreen extends Screen {
             );
             int ty = topY + 8;
             for (FormattedCharSequence line : lines) {
-                guiGraphics.text(this.font, line, DRAWER_X + 12, ty, COL_TEXT_SECONDARY, false);
+                guiGraphics.text(this.font, line, dx + 12, ty, COL_TEXT_SECONDARY, false);
                 ty += 10;
             }
             int enableY = topY + cardH - 24;
-            boolean enableHover = isInside(mouseX, mouseY, DRAWER_X + 12, enableY, DRAWER_W - 24, 18);
-            drawGlassBox(guiGraphics, DRAWER_X + 12, enableY, DRAWER_W - 24, 18,
+            boolean enableHover = isInside(mouseX, mouseY, dx + 12, enableY, DRAWER_W - 24, 18);
+            drawGlassBox(guiGraphics, dx + 12, enableY, DRAWER_W - 24, 18,
                     enableHover ? COL_BTN_HOVER : COL_BTN_ACTIVE,
                     enableHover ? COL_WARN_ACCENT : COL_BORDER_ACTIVE);
             Component enableLabel = Component.translatable("screen.rustmap.struct_enable_btn");
             guiGraphics.text(this.font, enableLabel,
-                    DRAWER_X + (DRAWER_W - this.font.width(enableLabel)) / 2,
+                    dx + (DRAWER_W - this.font.width(enableLabel)) / 2,
                     enableY + 5, COL_WARN_ACCENT, true);
-        } else {
-            // Search box frame + Find button
-            boolean searchFocused = this.searchBox != null && this.searchBox.isFocused();
-            drawGlassBox(guiGraphics, DRAWER_X + 6, topY, DRAWER_W - 58, 18,
-                    COL_INPUT_BG, searchFocused ? COL_BORDER_ACTIVE : COL_BORDER);
-
-            int findX = DRAWER_X + DRAWER_W - 48;
-            boolean findHover = isInside(mouseX, mouseY, findX, topY, 42, 18);
-            drawGlassBox(guiGraphics, findX, topY, 42, 18,
-                    findHover ? COL_BTN_HOVER : COL_BTN_BG, findHover ? COL_BORDER_ACTIVE : COL_BORDER);
-            Component findLabel = Component.translatable("screen.rustmap.find");
-            guiGraphics.text(this.font, findLabel, findX + (42 - this.font.width(findLabel)) / 2,
-                    topY + 5, COL_TEXT_PRIMARY, true);
-
-            // All / None buttons
-            int btnY = topY + 22;
-            int halfW = (DRAWER_W - 18) / 2;
-            boolean allHover = isInside(mouseX, mouseY, DRAWER_X + 6, btnY, halfW, 16);
-            drawGlassBox(guiGraphics, DRAWER_X + 6, btnY, halfW, 16,
-                    allHover ? COL_BTN_HOVER : COL_BTN_BG, allHover ? COL_BORDER_ACTIVE : COL_BORDER);
-            Component allLabel = Component.translatable("screen.rustmap.all");
-            guiGraphics.text(this.font, allLabel, DRAWER_X + 6 + (halfW - this.font.width(allLabel)) / 2,
-                    btnY + 4, allHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
-
-            int noneX = DRAWER_X + 12 + halfW;
-            boolean noneHover = isInside(mouseX, mouseY, noneX, btnY, halfW, 16);
-            drawGlassBox(guiGraphics, noneX, btnY, halfW, 16,
-                    noneHover ? COL_BTN_HOVER : COL_BTN_BG, noneHover ? COL_BORDER_ACTIVE : COL_BORDER);
-            Component noneLabel = Component.translatable("screen.rustmap.none");
-            guiGraphics.text(this.font, noneLabel, noneX + (halfW - this.font.width(noneLabel)) / 2,
-                    btnY + 4, noneHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
-
-            int listTop = btnY + 20;
-            int visibleRows = Math.max(1, (listBottom - listTop) / ROW_H);
-
-            List<Integer> kinds = filteredStructureKinds(dimId);
-            int maxScroll = Math.max(0, kinds.size() - visibleRows);
-            this.drawerScroll = Math.max(0, Math.min(this.drawerScroll, maxScroll));
-
-            int y = listTop;
-            for (int i = this.drawerScroll; i < Math.min(kinds.size(), this.drawerScroll + visibleRows); i++) {
-                int kind = kinds.get(i);
-                boolean enabled = (this.config.structureMask & StructurePin.bit(kind)) != 0;
-                drawFilterRow(
-                        guiGraphics,
-                        y,
-                        STRUCTURE_ICONS[kind],
-                        Component.translatable(StructurePin.translationKey(kind)),
-                        enabled,
-                        StructurePin.accentColor(kind),
-                        mouseX,
-                        mouseY
-                );
-                y += ROW_H;
-            }
-            drawScrollbar(guiGraphics, listTop, listBottom, kinds.size(), visibleRows, this.drawerScroll);
+            return;
         }
 
-        // Fixed bottom overlays: Spawn, Deaths, Chunk Grid, Slime Chunks (Overworld)
-        int ovY = listBottom + 2;
-        guiGraphics.fill(DRAWER_X + 8, ovY, DRAWER_X + DRAWER_W - 8, ovY + 1, COL_BORDER);
-        ovY += 4;
-        drawFilterRow(guiGraphics, ovY, ICON_SPAWN, Component.translatable("screen.rustmap.world_spawn"),
-                this.config.showSpawn, COL_SPAWN_ACCENT, mouseX, mouseY);
-        ovY += ROW_H;
-        drawFilterRow(guiGraphics, ovY, ICON_DEATH, Component.translatable("screen.rustmap.death_points"),
-                this.config.showDeaths, COL_DEATH_ACCENT, mouseX, mouseY);
-        ovY += ROW_H;
-        drawFilterRow(guiGraphics, ovY, ICON_GRID, Component.translatable("screen.rustmap.chunk_grid"),
-                this.config.showChunkGrid, COL_GRID_ACCENT, mouseX, mouseY);
-        if (dimId == 0) {
-            ovY += ROW_H;
-            drawFilterRow(guiGraphics, ovY, ICON_SLIME, Component.translatable("screen.rustmap.slime_chunks"),
-                    this.config.showSlimeChunks, COL_SLIME_ACCENT, mouseX, mouseY);
+        boolean searchFocused = this.searchBox != null && this.searchBox.isFocused();
+        drawGlassBox(guiGraphics, dx + 6, topY, DRAWER_W - 58, 18,
+                COL_INPUT_BG, searchFocused ? COL_EMERALD : COL_BORDER);
+
+        int findX = dx + DRAWER_W - 48;
+        boolean findHover = isInside(mouseX, mouseY, findX, topY, 42, 18);
+        drawGlassBox(guiGraphics, findX, topY, 42, 18,
+                findHover ? COL_EMERALD_HOVER : COL_EMERALD_DARK, COL_EMERALD);
+        Component findLabel = Component.translatable("screen.rustmap.find");
+        guiGraphics.text(this.font, findLabel, findX + (42 - this.font.width(findLabel)) / 2,
+                topY + 5, COL_TEXT_PRIMARY, true);
+
+        int btnY = topY + 22;
+        int halfW = (DRAWER_W - 18) / 2;
+        boolean allHover = isInside(mouseX, mouseY, dx + 6, btnY, halfW, 16);
+        drawGlassBox(guiGraphics, dx + 6, btnY, halfW, 16,
+                allHover ? COL_BTN_HOVER : COL_BTN_BG, allHover ? COL_EMERALD : COL_BORDER);
+        Component allLabel = Component.translatable("screen.rustmap.all");
+        guiGraphics.text(this.font, allLabel, dx + 6 + (halfW - this.font.width(allLabel)) / 2,
+                btnY + 4, allHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
+
+        int noneX = dx + 12 + halfW;
+        boolean noneHover = isInside(mouseX, mouseY, noneX, btnY, halfW, 16);
+        drawGlassBox(guiGraphics, noneX, btnY, halfW, 16,
+                noneHover ? COL_BTN_HOVER : COL_BTN_BG, noneHover ? COL_BORDER_ACTIVE : COL_BORDER);
+        Component noneLabel = Component.translatable("screen.rustmap.none");
+        guiGraphics.text(this.font, noneLabel, noneX + (halfW - this.font.width(noneLabel)) / 2,
+                btnY + 4, noneHover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
+
+        int listTop = btnY + 20;
+        int visibleRows = Math.max(1, (listBottom - listTop) / ROW_H);
+        List<Integer> kinds = filteredStructureKinds(dimId);
+        int maxScroll = Math.max(0, kinds.size() - visibleRows);
+        this.drawerScroll = Math.max(0, Math.min(this.drawerScroll, maxScroll));
+
+        int y = listTop;
+        for (int i = this.drawerScroll; i < Math.min(kinds.size(), this.drawerScroll + visibleRows); i++) {
+            int kind = kinds.get(i);
+            boolean enabled = (this.config.structureMask & StructurePin.bit(kind)) != 0;
+            drawFilterRow(
+                    guiGraphics,
+                    dx,
+                    y,
+                    STRUCTURE_ICONS[kind],
+                    Component.translatable(StructurePin.translationKey(kind)),
+                    enabled,
+                    StructurePin.accentColor(kind),
+                    mouseX,
+                    mouseY
+            );
+            y += ROW_H;
         }
+        drawScrollbar(guiGraphics, dx, listTop, listBottom, kinds.size(), visibleRows, this.drawerScroll);
     }
 
     private void renderBiomesTab(
             GuiGraphicsExtractor guiGraphics,
+            int dx,
             int dimId,
             int drawerH,
             int mouseX,
             int mouseY
     ) {
-        int topY = DRAWER_Y + TAB_H + 6;
+        int topY = DRAWER_Y + DRAWER_HEADER_H + 6;
         boolean searchFocused = this.searchBox != null && this.searchBox.isFocused();
-        drawGlassBox(guiGraphics, DRAWER_X + 6, topY, DRAWER_W - 12, 18,
-                COL_INPUT_BG, searchFocused ? COL_BORDER_ACTIVE : COL_BORDER);
+        drawGlassBox(guiGraphics, dx + 6, topY, DRAWER_W - 12, 18,
+                COL_INPUT_BG, searchFocused ? COL_EMERALD : COL_BORDER);
 
         int listTop = topY + 24;
         int listBottom = DRAWER_Y + drawerH - 6;
@@ -1158,28 +1770,28 @@ public final class WorldMapScreen extends Screen {
         int y = listTop;
         for (int i = this.drawerScroll; i < Math.min(biomes.size(), this.drawerScroll + visibleRows); i++) {
             BiomeCatalog.Entry entry = biomes.get(i);
-            boolean hover = isInside(mouseX, mouseY, DRAWER_X + 4, y, DRAWER_W - 8, ROW_H);
+            boolean hover = isInside(mouseX, mouseY, dx + 4, y, DRAWER_W - 8, ROW_H);
             if (hover) {
-                guiGraphics.fill(DRAWER_X + 4, y, DRAWER_X + DRAWER_W - 4, y + ROW_H, COL_BTN_HOVER);
+                guiGraphics.fill(dx + 4, y, dx + DRAWER_W - 4, y + ROW_H, COL_BTN_HOVER);
             }
-            // Biome color swatch
-            guiGraphics.fill(DRAWER_X + 10, y + 5, DRAWER_X + 20, y + 15, COL_BORDER_ACTIVE);
-            guiGraphics.fill(DRAWER_X + 11, y + 6, DRAWER_X + 19, y + 14, entry.colorRgb());
+            guiGraphics.fill(dx + 10, y + 5, dx + 20, y + 15, COL_BORDER_ACTIVE);
+            guiGraphics.fill(dx + 11, y + 6, dx + 19, y + 14, entry.colorRgb());
             guiGraphics.text(
                     this.font,
                     entry.displayName(),
-                    DRAWER_X + 26,
+                    dx + 26,
                     y + 6,
                     hover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
                     true
             );
             y += ROW_H;
         }
-        drawScrollbar(guiGraphics, listTop, listBottom, biomes.size(), visibleRows, this.drawerScroll);
+        drawScrollbar(guiGraphics, dx, listTop, listBottom, biomes.size(), visibleRows, this.drawerScroll);
     }
 
     private void renderWaypointsTab(
             GuiGraphicsExtractor guiGraphics,
+            int dx,
             String dimKey,
             int drawerH,
             int mouseX,
@@ -1189,7 +1801,7 @@ public final class WorldMapScreen extends Screen {
         List<DeathPoint> dimDeaths = deathsForDimension(dimKey);
         int totalRows = dimWaypoints.size() + dimDeaths.size();
 
-        int listTop = DRAWER_Y + TAB_H + 6;
+        int listTop = DRAWER_Y + DRAWER_HEADER_H + 6;
         int addBtnH = 20;
         int listBottom = DRAWER_Y + drawerH - addBtnH - 10;
         int rowH = ROW_H + 2;
@@ -1199,32 +1811,32 @@ public final class WorldMapScreen extends Screen {
 
         if (totalRows == 0) {
             Component empty = Component.translatable("screen.rustmap.wp_empty");
-            guiGraphics.text(this.font, empty, DRAWER_X + 10, listTop + 10, COL_TEXT_SECONDARY, false);
+            guiGraphics.text(this.font, empty, dx + 10, listTop + 10, COL_TEXT_SECONDARY, false);
         } else {
             int y = listTop;
             int endIdx = Math.min(totalRows, this.drawerScroll + visibleRows);
             for (int i = this.drawerScroll; i < endIdx; i++) {
-                boolean hover = isInside(mouseX, mouseY, DRAWER_X + 4, y, DRAWER_W - 10, rowH);
+                boolean hover = isInside(mouseX, mouseY, dx + 4, y, DRAWER_W - 10, rowH);
                 if (hover) {
-                    guiGraphics.fill(DRAWER_X + 4, y, DRAWER_X + DRAWER_W - 6, y + rowH, COL_BTN_HOVER);
+                    guiGraphics.fill(dx + 4, y, dx + DRAWER_W - 6, y + rowH, COL_BTN_HOVER);
                 }
-                int delX = DRAWER_X + DRAWER_W - 22;
+                int delX = dx + DRAWER_W - 22;
                 int visX = delX - 18;
                 int tpX = visX - 22;
 
                 if (i < dimWaypoints.size()) {
                     Waypoint wp = dimWaypoints.get(i);
-                    guiGraphics.fill(DRAWER_X + 4, y + 3, DRAWER_X + 6, y + rowH - 3, wp.color());
-                    drawScaledItem(guiGraphics, wp.iconStack(), DRAWER_X + 9, y + 5, 0.75f);
+                    guiGraphics.fill(dx + 4, y + 3, dx + 6, y + rowH - 3, wp.color());
+                    drawScaledItem(guiGraphics, wp.iconStack(), dx + 9, y + 5, 0.75f);
                     String label = wp.name();
                     if (this.font.width(label) > 98) {
                         label = this.font.plainSubstrByWidth(label, 92) + "..";
                     }
-                    guiGraphics.text(this.font, label, DRAWER_X + 26, y + 7,
+                    guiGraphics.text(this.font, label, dx + 26, y + 7,
                             wp.visible() ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY, true);
 
                     drawMiniAction(guiGraphics, tpX, y + 4, 20, 14, "TP",
-                            isInside(mouseX, mouseY, tpX, y + 4, 20, 14), COL_TEXT_PRIMARY);
+                            isInside(mouseX, mouseY, tpX, y + 4, 20, 14), COL_EMERALD);
                     drawMiniAction(guiGraphics, visX, y + 4, 16, 14, wp.visible() ? "●" : "○",
                             isInside(mouseX, mouseY, visX, y + 4, 16, 14),
                             wp.visible() ? wp.color() : COL_TEXT_SECONDARY);
@@ -1233,41 +1845,40 @@ public final class WorldMapScreen extends Screen {
                 } else {
                     int deathIdx = i - dimWaypoints.size();
                     DeathPoint dp = dimDeaths.get(deathIdx);
-                    guiGraphics.fill(DRAWER_X + 4, y + 3, DRAWER_X + 6, y + rowH - 3, COL_DEATH_ACCENT);
-                    drawScaledItem(guiGraphics, ICON_DEATH, DRAWER_X + 9, y + 5, 0.75f);
+                    guiGraphics.fill(dx + 4, y + 3, dx + 6, y + rowH - 3, COL_DEATH_ACCENT);
+                    drawScaledItem(guiGraphics, ICON_DEATH, dx + 9, y + 5, 0.75f);
                     String label = Component.translatable("screen.rustmap.death_point").getString()
                             + (deathIdx > 0 ? " #" + (deathIdx + 1) : "")
                             + " (" + dp.x() + ", " + dp.z() + ")";
                     if (this.font.width(label) > 116) {
                         label = this.font.plainSubstrByWidth(label, 110) + "..";
                     }
-                    guiGraphics.text(this.font, label, DRAWER_X + 26, y + 7, COL_TEXT_SECONDARY, true);
+                    guiGraphics.text(this.font, label, dx + 26, y + 7, COL_TEXT_SECONDARY, true);
 
                     int dTpX = delX - 24;
                     drawMiniAction(guiGraphics, dTpX, y + 4, 20, 14, "TP",
-                            isInside(mouseX, mouseY, dTpX, y + 4, 20, 14), COL_TEXT_PRIMARY);
+                            isInside(mouseX, mouseY, dTpX, y + 4, 20, 14), COL_EMERALD);
                     drawMiniAction(guiGraphics, delX, y + 4, 14, 14, "×",
                             isInside(mouseX, mouseY, delX, y + 4, 14, 14), COL_DEATH_ACCENT);
                 }
                 y += rowH;
             }
-            drawScrollbar(guiGraphics, listTop, listBottom, totalRows, visibleRows, this.drawerScroll);
+            drawScrollbar(guiGraphics, dx, listTop, listBottom, totalRows, visibleRows, this.drawerScroll);
         }
 
-        // "+ New Waypoint" button at bottom
         int addY = DRAWER_Y + drawerH - addBtnH - 6;
-        boolean addHover = isInside(mouseX, mouseY, DRAWER_X + 6, addY, DRAWER_W - 12, addBtnH);
-        drawGlassBox(guiGraphics, DRAWER_X + 6, addY, DRAWER_W - 12, addBtnH,
-                addHover ? COL_BTN_HOVER : COL_BTN_BG, addHover ? COL_BORDER_ACTIVE : COL_BORDER);
+        boolean addHover = isInside(mouseX, mouseY, dx + 6, addY, DRAWER_W - 12, addBtnH);
+        drawGlassBox(guiGraphics, dx + 6, addY, DRAWER_W - 12, addBtnH,
+                addHover ? COL_EMERALD_HOVER : COL_EMERALD_DARK, COL_EMERALD);
         Component addLabel = Component.translatable("screen.rustmap.wp_add_here");
         guiGraphics.text(this.font, addLabel,
-                DRAWER_X + (DRAWER_W - this.font.width(addLabel)) / 2,
+                dx + (DRAWER_W - this.font.width(addLabel)) / 2,
                 addY + 6, COL_TEXT_PRIMARY, true);
     }
 
-    /** Draws a sleek 3px obsidian scrollbar when list content exceeds visible rows. */
     private static void drawScrollbar(
             GuiGraphicsExtractor guiGraphics,
+            int drawerX,
             int topY,
             int bottomY,
             int totalItems,
@@ -1277,13 +1888,13 @@ public final class WorldMapScreen extends Screen {
         if (totalItems <= visibleRows || bottomY <= topY + 8) {
             return;
         }
-        int trackX = DRAWER_X + DRAWER_W - 5;
+        int trackX = drawerX + DRAWER_W - 5;
         int trackH = bottomY - topY - 4;
         guiGraphics.fill(trackX, topY + 2, trackX + 3, topY + 2 + trackH, COL_SWITCH_OFF);
         int thumbH = Math.max(16, (trackH * visibleRows) / totalItems);
         int maxScroll = Math.max(1, totalItems - visibleRows);
         int thumbY = topY + 2 + ((trackH - thumbH) * scrollOffset) / maxScroll;
-        guiGraphics.fill(trackX, thumbY, trackX + 3, thumbY + thumbH, COL_BORDER_ACTIVE);
+        guiGraphics.fill(trackX, thumbY, trackX + 3, thumbY + thumbH, COL_EMERALD);
     }
 
     private void drawMiniAction(
@@ -1304,6 +1915,7 @@ public final class WorldMapScreen extends Screen {
 
     private void drawFilterRow(
             GuiGraphicsExtractor guiGraphics,
+            int drawerX,
             int y,
             ItemStack icon,
             Component label,
@@ -1312,28 +1924,28 @@ public final class WorldMapScreen extends Screen {
             int mouseX,
             int mouseY
     ) {
-        boolean rowHover = isInside(mouseX, mouseY, DRAWER_X + 4, y, DRAWER_W - 8, ROW_H);
+        boolean rowHover = isInside(mouseX, mouseY, drawerX + 4, y, DRAWER_W - 8, ROW_H);
         if (rowHover) {
-            guiGraphics.fill(DRAWER_X + 4, y, DRAWER_X + DRAWER_W - 4, y + ROW_H, COL_BTN_HOVER);
+            guiGraphics.fill(drawerX + 4, y, drawerX + DRAWER_W - 4, y + ROW_H, COL_BTN_HOVER);
         }
         if (enabled) {
-            guiGraphics.fill(DRAWER_X + 4, y + 4, DRAWER_X + 6, y + ROW_H - 4, accent);
+            guiGraphics.fill(drawerX + 4, y + 4, drawerX + 6, y + ROW_H - 4, accent);
         }
-        drawScaledItem(guiGraphics, icon, DRAWER_X + 10, y + 4, 0.75f);
+        drawScaledItem(guiGraphics, icon, drawerX + 10, y + 4, 0.75f);
         guiGraphics.text(
                 this.font,
                 label,
-                DRAWER_X + 27,
+                drawerX + 27,
                 y + 6,
                 enabled ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
                 true
         );
-        drawPillSwitch(guiGraphics, DRAWER_X + DRAWER_W - 28, y + 5, enabled);
+        drawPillSwitch(guiGraphics, drawerX + DRAWER_W - 28, y + 5, enabled);
     }
 
     private static void drawPillSwitch(GuiGraphicsExtractor guiGraphics, int x, int y, boolean on) {
         int track = on ? COL_SWITCH_ON : COL_SWITCH_OFF;
-        int border = on ? COL_BORDER_ACTIVE : COL_BORDER;
+        int border = on ? COL_EMERALD : COL_BORDER;
         drawGlassBox(guiGraphics, x, y, 20, 10, track, border);
         int knobX = on ? (x + 11) : (x + 2);
         int knobColor = on ? COL_KNOB_ON : COL_KNOB_OFF;
@@ -1345,7 +1957,7 @@ public final class WorldMapScreen extends Screen {
         int x = (this.width - WP_DIALOG_W) / 2;
         int y = (this.height - WP_DIALOG_H) / 2;
 
-        drawGlassBox(guiGraphics, x, y, WP_DIALOG_W, WP_DIALOG_H, COL_PANEL_BG, COL_BORDER_ACTIVE);
+        drawElevatedGlass(guiGraphics, x, y, WP_DIALOG_W, WP_DIALOG_H, COL_PANEL_BG, COL_BORDER_ACTIVE);
         guiGraphics.fill(x + 1, y + 1, x + WP_DIALOG_W - 1, y + 20, COL_PANEL_HEADER);
         guiGraphics.fill(x + 1, y + 20, x + WP_DIALOG_W - 1, y + 21, COL_BORDER);
 
@@ -1353,10 +1965,8 @@ public final class WorldMapScreen extends Screen {
                 + "  (" + this.wpDialogX + ", " + this.wpDialogZ + ")";
         guiGraphics.text(this.font, title, x + 10, y + 6, COL_TEXT_PRIMARY, true);
 
-        // Name input frame
-        drawGlassBox(guiGraphics, x + 10, y + 27, WP_DIALOG_W - 20, 20, COL_INPUT_BG, COL_BORDER_ACTIVE);
+        drawGlassBox(guiGraphics, x + 10, y + 27, WP_DIALOG_W - 20, 20, COL_INPUT_BG, COL_EMERALD);
 
-        // 8 Color swatches
         int colorY = y + 55;
         for (int i = 0; i < Waypoint.PRESET_COLORS.length; i++) {
             int cx = x + 12 + i * 27;
@@ -1366,22 +1976,20 @@ public final class WorldMapScreen extends Screen {
             guiGraphics.fill(cx + 1, colorY + 1, cx + 17, colorY + 17, Waypoint.PRESET_COLORS[i]);
         }
 
-        // 8 Item icons
         int iconY = y + 83;
         for (int i = 0; i < Waypoint.PRESET_ICON_COUNT; i++) {
             int ix = x + 12 + i * 27;
             boolean sel = this.wpDialogIconIdx == i;
             drawGlassBox(guiGraphics, ix - 1, iconY - 1, 20, 20,
-                    sel ? COL_BTN_ACTIVE : COL_BTN_BG, sel ? COL_ACCENT : COL_BORDER);
+                    sel ? COL_BTN_ACTIVE : COL_BTN_BG, sel ? COL_EMERALD : COL_BORDER);
             drawScaledItem(guiGraphics, Waypoint.presetIcon(i), ix + 3, iconY + 3, 0.75f);
         }
 
-        // Save / Cancel buttons
         int btnY = y + WP_DIALOG_H - 28;
         int btnW = (WP_DIALOG_W - 30) / 2;
         boolean saveHover = isInside(mouseX, mouseY, x + 10, btnY, btnW, 20);
         drawGlassBox(guiGraphics, x + 10, btnY, btnW, 20,
-                saveHover ? COL_BTN_HOVER : COL_BTN_ACTIVE, saveHover ? COL_ACCENT : COL_BORDER_ACTIVE);
+                saveHover ? COL_EMERALD_HOVER : COL_EMERALD_DARK, COL_EMERALD);
         Component saveLabel = Component.translatable("screen.rustmap.wp_save");
         guiGraphics.text(this.font, saveLabel, x + 10 + (btnW - this.font.width(saveLabel)) / 2,
                 btnY + 6, COL_TEXT_PRIMARY, true);
@@ -1400,7 +2008,7 @@ public final class WorldMapScreen extends Screen {
         int x = (this.width - WARN_W) / 2;
         int y = (this.height - WARN_H) / 2;
 
-        drawGlassBox(guiGraphics, x, y, WARN_W, WARN_H, COL_PANEL_BG, COL_WARN_ACCENT);
+        drawElevatedGlass(guiGraphics, x, y, WARN_W, WARN_H, COL_PANEL_BG, COL_WARN_ACCENT);
         guiGraphics.fill(x + 1, y + 1, x + WARN_W - 1, y + 22, COL_PANEL_HEADER);
         guiGraphics.fill(x + 1, y + 22, x + WARN_W - 1, y + 23, COL_BORDER);
         guiGraphics.text(
@@ -1440,43 +2048,29 @@ public final class WorldMapScreen extends Screen {
                 btnY + 6, COL_TEXT_SECONDARY, true);
     }
 
-    private void renderBottomCursorPill(
-            GuiGraphicsExtractor guiGraphics,
-            int cursorX,
-            int cursorZ,
-            Optional<String> cursorBiome
-    ) {
-        String biomeDisplay = cursorBiome.map(WorldMapScreen::formatBiomeName).orElse("No seed");
-        String text = String.format(Locale.ROOT, "X %d, Z %d  •  %s", cursorX, cursorZ, biomeDisplay);
-        int pillW = this.font.width(text) + 16;
-        int py = this.height - 28;
-        drawGlassBox(guiGraphics, PAD, py, pillW, 20, COL_PANEL_BG, COL_BORDER);
-        guiGraphics.text(this.font, text, PAD + 8, py + 6, COL_TEXT_PRIMARY, true);
-    }
-
     private void renderMarkerTooltip(
             GuiGraphicsExtractor guiGraphics,
             HoveredMarker marker,
-            double playerX,
-            double playerZ,
+            double refX,
+            double refZ,
             int mouseX,
             int mouseY
     ) {
-        int dist = (int) Math.round(Math.hypot(marker.x() - playerX, marker.z() - playerZ));
+        int dist = (int) Math.round(Math.hypot(marker.x() - refX, marker.z() - refZ));
         String coords = marker.hasY()
                 ? String.format(Locale.ROOT, "%d, %d, %d", marker.x(), marker.y(), marker.z())
                 : String.format(Locale.ROOT, "%d, %d", marker.x(), marker.z());
         String text = String.format(Locale.ROOT, "%s  •  %s  •  %dm", marker.title(), coords, dist);
         int tw = this.font.width(text) + 16;
         int tx = Math.min(this.width - tw - 8, mouseX + 12);
-        int ty = Math.max(TOP_Y + TOP_H + 6, mouseY - 22);
-        drawGlassBox(guiGraphics, tx, ty, tw, 18, COL_PANEL_BG, COL_BORDER_ACTIVE);
+        int ty = Math.max(TOP_BAR_Y + TOP_BAR_H + 6, mouseY - 22);
+        drawElevatedGlass(guiGraphics, tx, ty, tw, 18, COL_PANEL_BG, COL_BORDER_ACTIVE);
         guiGraphics.fill(tx + 1, ty + 1, tx + 3, ty + 17, marker.accentColor());
         guiGraphics.text(this.font, text, tx + 8, ty + 5, COL_TEXT_PRIMARY, true);
     }
 
     private Component linkedDimensionMenuLabel() {
-        String dim = activeDimensionKey();
+        String dim = viewedDimensionKey();
         if (dim.contains("nether")) {
             int owX = this.ctxWorldX * 8;
             int owZ = this.ctxWorldZ * 8;
@@ -1496,9 +2090,10 @@ public final class WorldMapScreen extends Screen {
         int x = this.ctxMenuX;
         int y = this.ctxMenuY;
 
-        drawGlassBox(guiGraphics, x, y, CTX_MENU_W, menuH, COL_PANEL_BG, COL_BORDER_ACTIVE);
+        drawElevatedGlass(guiGraphics, x, y, CTX_MENU_W, menuH, COL_PANEL_BG, COL_BORDER_ACTIVE);
         guiGraphics.fill(x + 1, y + 1, x + CTX_MENU_W - 1, y + CTX_HEADER_H, COL_PANEL_HEADER);
-        guiGraphics.fill(x + 1, y + CTX_HEADER_H, x + CTX_MENU_W - 1, y + CTX_HEADER_H + 1, COL_BORDER);
+        guiGraphics.fill(x + 1, y + CTX_HEADER_H - 1, x + 36, y + CTX_HEADER_H, COL_EMERALD);
+        guiGraphics.fill(x + 36, y + CTX_HEADER_H - 1, x + CTX_MENU_W - 1, y + CTX_HEADER_H, COL_BORDER);
         String header = (this.ctxWorldY != StructurePin.SURFACE_Y_NONE)
                 ? String.format(Locale.ROOT, "X %d, Y %d, Z %d", this.ctxWorldX, this.ctxWorldY, this.ctxWorldZ)
                 : String.format(Locale.ROOT, "X %d, Z %d", this.ctxWorldX, this.ctxWorldZ);
@@ -1517,16 +2112,32 @@ public final class WorldMapScreen extends Screen {
             boolean hovered = isInside(mouseX, mouseY, x + 2, iy, CTX_MENU_W - 4, CTX_ITEM_H);
             if (hovered) {
                 guiGraphics.fill(x + 2, iy, x + CTX_MENU_W - 2, iy + CTX_ITEM_H, COL_BTN_HOVER);
+                guiGraphics.fill(x + 2, iy + 3, x + 4, iy + CTX_ITEM_H - 3, COL_EMERALD);
             }
             guiGraphics.text(
                     this.font,
                     labels[i],
-                    x + 8,
+                    x + 9,
                     iy + 6,
                     hovered ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY,
                     true
             );
         }
+    }
+
+    private static void drawElevatedGlass(
+            GuiGraphicsExtractor guiGraphics,
+            int x,
+            int y,
+            int w,
+            int h,
+            int bg,
+            int border
+    ) {
+        guiGraphics.fill(x + 2, y + 2, x + w + 2, y + h + 2, COL_SHADOW);
+        guiGraphics.fill(x, y, x + w, y + h, border);
+        guiGraphics.fill(x + 1, y + 1, x + w - 1, y + h - 1, bg);
+        guiGraphics.fill(x + 1, y + 1, x + w - 1, y + 2, COL_BEVEL_TOP);
     }
 
     private static void drawGlassBox(
@@ -1540,6 +2151,20 @@ public final class WorldMapScreen extends Screen {
     ) {
         guiGraphics.fill(x, y, x + w, y + h, border);
         guiGraphics.fill(x + 1, y + 1, x + w - 1, y + h - 1, bg);
+    }
+
+    private static void drawHollowRect(
+            GuiGraphicsExtractor guiGraphics,
+            int x,
+            int y,
+            int w,
+            int h,
+            int color
+    ) {
+        guiGraphics.fill(x, y, x + w, y + 1, color);
+        guiGraphics.fill(x, y + h - 1, x + w, y + h, color);
+        guiGraphics.fill(x, y + 1, x + 1, y + h - 1, color);
+        guiGraphics.fill(x + w - 1, y + 1, x + w, y + h - 1, color);
     }
 
     private static boolean isInside(double mx, double my, int x, int y, int w, int h) {
@@ -1601,34 +2226,83 @@ public final class WorldMapScreen extends Screen {
     }
 
     private boolean isPointerOverUi(double mx, double my) {
+        if (mx < RULER_THICKNESS || my < RULER_THICKNESS) {
+            return true;
+        }
         if (this.ctxMenuOpen) {
             int menuH = CTX_HEADER_H + CTX_ITEM_H * CTX_ITEM_COUNT + 6;
             if (isInside(mx, my, this.ctxMenuX, this.ctxMenuY, CTX_MENU_W, menuH)) {
                 return true;
             }
         }
-        int topRightX = this.btnSettingsX + this.btnSettingsW;
-        if (isInside(mx, my, PAD, TOP_Y, topRightX - PAD, TOP_H)) {
+        int topEnd = (this.coordXBox != null && this.coordXBox.isVisible())
+                ? (this.centerBtnX + TOP_BAR_H)
+                : (this.dimBarX + 22 * 3 + 4);
+        if (isInside(mx, my, TOP_BAR_X, TOP_BAR_Y, topEnd - TOP_BAR_X, TOP_BAR_H)) {
             return true;
         }
-        if (this.infoPillW > 0 && isInside(mx, my, this.infoPillX, TOP_Y, this.infoPillW, TOP_H)) {
+        if (this.infoPillW > 0 && isInside(mx, my, this.infoPillX, TOP_BAR_Y, this.infoPillW, TOP_BAR_H)) {
             return true;
         }
-        if (this.drawerOpen) {
-            return isInside(mx, my, DRAWER_X, DRAWER_Y, DRAWER_W, drawerHeight());
+        if (isInside(mx, my, RAIL_X, RAIL_Y, RAIL_BTN, 4 * RAIL_BTN + 3 * RAIL_GAP)) {
+            return true;
+        }
+        if (this.drawerSlideAnim > 0.05f
+                && isInside(mx, my, currentDrawerX(), DRAWER_Y, DRAWER_W, drawerHeight())) {
+            return true;
+        }
+        int rx = rightDockX();
+        int rightCount = (viewedDimensionId() == 0) ? 7 : 6;
+        if (isInside(mx, my, rx, RAIL_Y, RIGHT_BTN, rightCount * RIGHT_BTN + (rightCount - 1) * RIGHT_GAP)) {
+            return true;
+        }
+        if (isInside(mx, my, rx, this.height - 10 - RIGHT_BTN * 2 - 3, RIGHT_BTN, RIGHT_BTN * 2 + 3)) {
+            return true;
+        }
+        if (isInside(mx, my, this.bottomDockX, this.bottomDockY, this.bottomDockW, BOTTOM_TILE + 6)) {
+            return true;
         }
         return false;
     }
 
-    private String activeDimensionKey() {
+    private String playerDimensionKey() {
         if (this.minecraft == null || this.minecraft.level == null) {
             return "minecraft:overworld";
         }
         return this.minecraft.level.dimension().identifier().toString();
     }
 
-    private int activeDimensionId() {
-        return LoadedChunkExtractor.resolveDimensionId(this.bridge, activeDimensionKey());
+    private int playerDimensionId() {
+        return LoadedChunkExtractor.resolveDimensionId(this.bridge, playerDimensionKey());
+    }
+
+    private int viewedDimensionId() {
+        return this.viewDimId >= 0 ? this.viewDimId : playerDimensionId();
+    }
+
+    private String viewedDimensionKey() {
+        int vd = viewedDimensionId();
+        return vd == playerDimensionId() ? playerDimensionKey() : dimensionKeyForId(vd);
+    }
+
+    private void switchPreviewDimension(int newDimId) {
+        int oldDim = viewedDimensionId();
+        if (newDimId == oldDim) {
+            return;
+        }
+        double cx = this.camera.centerX();
+        double cz = this.camera.centerZ();
+        if (oldDim == 0 && newDimId == 1) {
+            this.camera.centerOn(cx / 8.0, cz / 8.0);
+        } else if (oldDim == 1 && newDimId == 0) {
+            this.camera.centerOn(cx * 8.0, cz * 8.0);
+        } else if (newDimId == 2) {
+            this.camera.centerOn(0.0, 0.0);
+        }
+        this.viewDimId = newDimId;
+        this.bottomDockScroll = 0;
+        this.drawerScroll = 0;
+        this.ctxMenuOpen = false;
     }
 
     private void openWaypointDialog(int worldX, int worldZ) {
@@ -1652,7 +2326,7 @@ public final class WorldMapScreen extends Screen {
                 : 64;
         Waypoint created = Waypoint.create(
                 name,
-                activeDimensionKey(),
+                viewedDimensionKey(),
                 this.wpDialogX,
                 y,
                 this.wpDialogZ,
@@ -1663,10 +2337,36 @@ public final class WorldMapScreen extends Screen {
         this.onWaypointsChanged.run();
         this.wpDialogOpen = false;
         syncEditBoxVisibility();
+        triggerTargetPulse(created.x(), created.z(), viewedDimensionId(), created.color());
         showToast(created.name() + " (" + created.x() + ", " + created.z() + ")");
     }
 
-    /** Parses {@code "X Z"} or {@code "X, Z"} in the search box and jumps directly there (like mcseedshare). */
+    private boolean tryJumpFromTopCoordinateBoxes() {
+        if (this.coordXBox == null || this.coordZBox == null) {
+            return false;
+        }
+        String rx = this.coordXBox.getValue().trim();
+        String rz = this.coordZBox.getValue().trim();
+        if (rx.isEmpty() && rz.isEmpty()) {
+            return false;
+        }
+        try {
+            int tx = rx.isEmpty() ? (int) Math.round(this.camera.centerX()) : Integer.parseInt(rx);
+            int tz = rz.isEmpty() ? (int) Math.round(this.camera.centerZ()) : Integer.parseInt(rz);
+            if (Math.abs(tx) > 30_000_000 || Math.abs(tz) > 30_000_000) {
+                return false;
+            }
+            this.camera.flyTo(tx, tz, 4.0);
+            this.coordXBox.setFocused(false);
+            this.coordZBox.setFocused(false);
+            triggerTargetPulse(tx, tz, viewedDimensionId(), COL_EMERALD);
+            showToast("X: " + tx + ", Z: " + tz);
+            return true;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
+
     private boolean tryJumpToTypedCoordinates() {
         if (this.searchBox == null) {
             return false;
@@ -1685,12 +2385,10 @@ public final class WorldMapScreen extends Screen {
             if (Math.abs(tx) > 30_000_000 || Math.abs(tz) > 30_000_000) {
                 return false;
             }
-            this.camera.centerOn(tx, tz);
-            if (this.camera.blocksPerPixel() > 4.0) {
-                this.camera.resetZoom();
-            }
+            this.camera.flyTo(tx, tz, 4.0);
             this.searchBox.setFocused(false);
-            showToast("X " + tx + ", Z " + tz);
+            triggerTargetPulse(tx, tz, viewedDimensionId(), COL_EMERALD);
+            showToast("X: " + tx + ", Z: " + tz);
             return true;
         } catch (NumberFormatException ignored) {
             return false;
@@ -1702,6 +2400,7 @@ public final class WorldMapScreen extends Screen {
             return;
         }
         if (!this.config.enableStructurePrediction) {
+            this.pendingEnableKindAfterWarn = -1;
             this.structWarnOpen = true;
             syncEditBoxVisibility();
             return;
@@ -1710,7 +2409,7 @@ public final class WorldMapScreen extends Screen {
             showToast(Component.translatable("screen.rustmap.no_seed_toast").getString());
             return;
         }
-        int dimId = activeDimensionId();
+        int dimId = viewedDimensionId();
         List<Integer> matched = filteredStructureKinds(dimId);
         int queryMask = 0;
         for (int kind : matched) {
@@ -1732,10 +2431,8 @@ public final class WorldMapScreen extends Screen {
                 dimId, cx, cz, queryMask, this.config.structureSearchRadius);
         if (found.isPresent()) {
             StructurePin pin = found.get();
-            this.camera.centerOn(pin.blockX(), pin.blockZ());
-            if (this.camera.blocksPerPixel() > 8.0) {
-                this.camera.resetZoom();
-            }
+            this.camera.flyTo(pin.blockX(), pin.blockZ(), 4.0);
+            triggerTargetPulse(pin.blockX(), pin.blockZ(), dimId, StructurePin.accentColor(pin.kind()));
             String name = formatStructureTitle(pin);
             showToast(name + " (" + pin.blockX() + ", " + pin.blockZ() + ")");
             if (this.searchBox != null) {
@@ -1751,7 +2448,7 @@ public final class WorldMapScreen extends Screen {
             showToast(Component.translatable("screen.rustmap.no_seed_toast").getString());
             return;
         }
-        int dimId = activeDimensionId();
+        int dimId = viewedDimensionId();
         int cx = (int) Math.floor(this.camera.centerX());
         int cz = (int) Math.floor(this.camera.centerZ());
         Optional<int[]> found = this.bridge.findNearestBiome(
@@ -1764,13 +2461,26 @@ public final class WorldMapScreen extends Screen {
             this.foundBiomeZ = bz;
             this.foundBiomeColor = biome.colorRgb();
             this.foundBiomeDim = dimId;
-            this.camera.centerOn(bx, bz);
-            if (this.camera.blocksPerPixel() > 8.0) {
-                this.camera.resetZoom();
-            }
+            this.camera.flyTo(bx, bz, 6.0);
+            triggerTargetPulse(bx, bz, dimId, biome.colorRgb());
             showToast(biome.displayName() + " (" + bx + ", " + bz + ")");
         } else {
             showToast(Component.translatable("screen.rustmap.biome_not_found").getString());
+        }
+    }
+
+    private void centerOnPlayerAnimated(boolean resetZoom) {
+        if (this.minecraft != null && this.minecraft.player != null) {
+            LocalPlayer p = this.minecraft.player;
+            this.viewDimId = playerDimensionId();
+            if (resetZoom) {
+                this.camera.centerOn(p.getX(), p.getZ());
+                this.camera.resetZoom();
+            } else {
+                this.camera.flyTo(p.getX(), p.getZ(), this.camera.blocksPerPixel());
+            }
+            triggerTargetPulse((int) Math.floor(p.getX()), (int) Math.floor(p.getZ()),
+                    this.viewDimId, COL_EMERALD);
         }
     }
 
@@ -1851,9 +2561,9 @@ public final class WorldMapScreen extends Screen {
                 showToast(Component.translatable("screen.rustmap.copied_toast", clip).getString());
             }
         } else if (idx == 3) {
-            this.camera.centerOn(this.ctxWorldX, this.ctxWorldZ);
+            this.camera.flyTo(this.ctxWorldX, this.ctxWorldZ, this.camera.blocksPerPixel());
         } else if (idx == 4 && this.minecraft != null) {
-            String dim = activeDimensionKey();
+            String dim = viewedDimensionKey();
             String clip;
             if (dim.contains("nether")) {
                 clip = (this.ctxWorldX * 8) + " " + (this.ctxWorldZ * 8);
@@ -1893,35 +2603,10 @@ public final class WorldMapScreen extends Screen {
         onClose();
     }
 
-    private boolean handleToolbarAndDrawerClick(double mx, double my) {
-        if (isInside(mx, my, this.btnChunksX, TOP_Y, this.btnChunksW, TOP_H)) {
-            playClickSound();
-            this.config.showRealChunks = !this.config.showRealChunks;
-            this.config.save();
-            return true;
-        }
-        if (isInside(mx, my, this.btnFilterX, TOP_Y, this.btnFilterW, TOP_H)) {
-            playClickSound();
-            this.drawerOpen = !this.drawerOpen;
-            syncEditBoxVisibility();
-            return true;
-        }
-        if (isInside(mx, my, this.btnInfoX, TOP_Y, this.btnInfoW, TOP_H)) {
-            playClickSound();
-            this.config.showDetails = !this.config.showDetails;
-            this.config.save();
-            return true;
-        }
-        if (isInside(mx, my, this.btnSettingsX, TOP_Y, this.btnSettingsW, TOP_H)) {
-            playClickSound();
-            if (this.minecraft != null) {
-                this.minecraft.gui.setScreen(new RustMapConfigScreen(this, this.config, this::syncFromConfig));
-            }
-            return true;
-        }
-        if (this.infoPillW > 0
-                && this.activeSeed.isPresent()
-                && isInside(mx, my, this.infoPillX, TOP_Y, this.infoPillW, TOP_H)) {
+    private boolean handleHudAndDocksClick(double mx, double my) {
+        // 1. Top Command Bar: Seed pill, 3 Dimension tiles, Go! & Center buttons
+        if (this.activeSeed.isPresent()
+                && isInside(mx, my, this.seedPillX, TOP_BAR_Y, this.seedPillW, TOP_BAR_H)) {
             playClickSound();
             if (this.minecraft != null) {
                 String seedStr = Long.toString(this.activeSeed.getAsLong());
@@ -1931,137 +2616,268 @@ public final class WorldMapScreen extends Screen {
             return true;
         }
 
-        if (!this.drawerOpen) {
-            return false;
-        }
-        int drawerH = drawerHeight();
-        if (!isInside(mx, my, DRAWER_X, DRAWER_Y, DRAWER_W, drawerH)) {
-            return false;
-        }
-
-        // Tab clicks
-        if (my < DRAWER_Y + TAB_H) {
-            int tabW = DRAWER_W / 3;
-            int clickedTab = Math.min(2, Math.max(0, (int) ((mx - DRAWER_X) / tabW)));
-            if (clickedTab != this.activeTab) {
+        for (int d = 0; d < 3; d++) {
+            int dx = this.dimBarX + 2 + d * 22;
+            if (isInside(mx, my, dx, TOP_BAR_Y + 2, 20, 18)) {
                 playClickSound();
-                this.activeTab = clickedTab;
-                this.drawerScroll = 0;
-                if (this.searchBox != null) {
-                    this.searchBox.setValue("");
-                }
-                syncEditBoxVisibility();
-            }
-            return true;
-        }
-
-        int dimId = activeDimensionId();
-        String dimKey = activeDimensionKey();
-        if (this.activeTab == TAB_STRUCTURES) {
-            return handleStructuresTabClick(mx, my, dimId, drawerH);
-        }
-        if (this.activeTab == TAB_BIOMES) {
-            return handleBiomesTabClick(mx, my, dimId, drawerH);
-        }
-        return handleWaypointsTabClick(mx, my, dimKey, drawerH);
-    }
-
-    private boolean handleStructuresTabClick(double mx, double my, int dimId, int drawerH) {
-        int topY = DRAWER_Y + TAB_H + 6;
-        int overlayRows = (dimId == 0) ? 4 : 3;
-        int bottomSectionH = overlayRows * ROW_H + 10;
-        int listBottom = DRAWER_Y + drawerH - bottomSectionH;
-
-        if (!this.config.enableStructurePrediction) {
-            int cardH = Math.min(96, Math.max(66, listBottom - topY - 8));
-            int enableY = topY + cardH - 24;
-            if (isInside(mx, my, DRAWER_X + 12, enableY, DRAWER_W - 24, 18)) {
-                playClickSound();
-                this.structWarnOpen = true;
-                syncEditBoxVisibility();
+                switchPreviewDimension(d);
                 return true;
             }
-        } else {
-            int findX = DRAWER_X + DRAWER_W - 48;
-            if (isInside(mx, my, findX, topY, 42, 18)) {
-                playClickSound();
-                jumpToNearestFilteredStructure();
-                return true;
-            }
-            int btnY = topY + 22;
-            int halfW = (DRAWER_W - 18) / 2;
-            List<Integer> kinds = filteredStructureKinds(dimId);
-            if (isInside(mx, my, DRAWER_X + 6, btnY, halfW, 16)) {
-                playClickSound();
-                for (int kind : kinds) {
-                    this.config.structureMask |= StructurePin.bit(kind);
-                }
-                this.config.save();
-                return true;
-            }
-            int noneX = DRAWER_X + 12 + halfW;
-            if (isInside(mx, my, noneX, btnY, halfW, 16)) {
-                playClickSound();
-                for (int kind : kinds) {
-                    this.config.structureMask &= ~StructurePin.bit(kind);
-                }
-                this.config.save();
-                return true;
-            }
+        }
 
-            int listTop = btnY + 20;
-            int visibleRows = Math.max(1, (listBottom - listTop) / ROW_H);
+        if (this.coordXBox != null && this.coordXBox.isVisible()) {
+            if (isInside(mx, my, this.goBtnX, TOP_BAR_Y, this.goBtnW, TOP_BAR_H)) {
+                playClickSound();
+                tryJumpFromTopCoordinateBoxes();
+                return true;
+            }
+            if (isInside(mx, my, this.centerBtnX, TOP_BAR_Y, TOP_BAR_H, TOP_BAR_H)) {
+                playClickSound();
+                centerOnPlayerAnimated(false);
+                return true;
+            }
+        }
 
-            if (my >= listTop && my < listBottom) {
-                int rowIdx = (int) ((my - listTop) / ROW_H);
-                int idx = this.drawerScroll + rowIdx;
-                if (rowIdx < visibleRows && idx >= 0 && idx < kinds.size()) {
-                    playClickSound();
-                    this.config.structureMask ^= StructurePin.bit(kinds.get(idx));
-                    this.config.save();
+        // 2. Left Vertical Tool Rail
+        for (int i = 0; i < 4; i++) {
+            int by = RAIL_Y + i * (RAIL_BTN + RAIL_GAP);
+            if (isInside(mx, my, RAIL_X, by, RAIL_BTN, RAIL_BTN)) {
+                playClickSound();
+                if (i == 3) {
+                    if (this.minecraft != null) {
+                        this.minecraft.gui.setScreen(
+                                new RustMapConfigScreen(this, this.config, this::syncFromConfig));
+                    }
                     return true;
                 }
+                if (this.drawerOpen && this.activeTab == i) {
+                    this.drawerOpen = false;
+                } else {
+                    this.drawerOpen = true;
+                    if (this.activeTab != i) {
+                        this.activeTab = i;
+                        this.drawerScroll = 0;
+                        if (this.searchBox != null) {
+                            this.searchBox.setValue("");
+                        }
+                    }
+                }
+                syncEditBoxVisibility();
+                return true;
             }
         }
 
-        int ovY = listBottom + 6;
-        if (isInside(mx, my, DRAWER_X + 4, ovY, DRAWER_W - 8, ROW_H)) {
+        // 3. Right Vertical Layer & Zoom Dock
+        int rx = rightDockX();
+        int ry = RAIL_Y;
+        int dimId = viewedDimensionId();
+        if (isInside(mx, my, rx, ry, RIGHT_BTN, RIGHT_BTN)) {
             playClickSound();
-            this.config.showSpawn = !this.config.showSpawn;
+            this.config.showTerrainView = !this.config.showTerrainView;
             this.config.save();
             return true;
         }
-        ovY += ROW_H;
-        if (isInside(mx, my, DRAWER_X + 4, ovY, DRAWER_W - 8, ROW_H)) {
+        ry += RIGHT_BTN + RIGHT_GAP;
+        if (isInside(mx, my, rx, ry, RIGHT_BTN, RIGHT_BTN)) {
             playClickSound();
-            this.config.showDeaths = !this.config.showDeaths;
+            this.config.showRealChunks = !this.config.showRealChunks;
             this.config.save();
             return true;
         }
-        ovY += ROW_H;
-        if (isInside(mx, my, DRAWER_X + 4, ovY, DRAWER_W - 8, ROW_H)) {
+        ry += RIGHT_BTN + RIGHT_GAP;
+        if (isInside(mx, my, rx, ry, RIGHT_BTN, RIGHT_BTN)) {
             playClickSound();
             this.config.showChunkGrid = !this.config.showChunkGrid;
             this.config.save();
             return true;
         }
+        ry += RIGHT_BTN + RIGHT_GAP;
         if (dimId == 0) {
-            ovY += ROW_H;
-            if (isInside(mx, my, DRAWER_X + 4, ovY, DRAWER_W - 8, ROW_H)) {
+            if (isInside(mx, my, rx, ry, RIGHT_BTN, RIGHT_BTN)) {
                 playClickSound();
                 this.config.showSlimeChunks = !this.config.showSlimeChunks;
                 this.config.save();
                 return true;
             }
+            ry += RIGHT_BTN + RIGHT_GAP;
         }
-        return false;
+        if (isInside(mx, my, rx, ry, RIGHT_BTN, RIGHT_BTN)) {
+            playClickSound();
+            this.config.showSpawn = !this.config.showSpawn;
+            this.config.save();
+            return true;
+        }
+        ry += RIGHT_BTN + RIGHT_GAP;
+        if (isInside(mx, my, rx, ry, RIGHT_BTN, RIGHT_BTN)) {
+            playClickSound();
+            this.config.showDeaths = !this.config.showDeaths;
+            this.config.save();
+            return true;
+        }
+        ry += RIGHT_BTN + RIGHT_GAP;
+        if (isInside(mx, my, rx, ry, RIGHT_BTN, RIGHT_BTN)) {
+            playClickSound();
+            this.config.showDetails = !this.config.showDetails;
+            this.config.save();
+            return true;
+        }
+
+        int zoomInY = this.height - 10 - RIGHT_BTN * 2 - 3;
+        int zoomOutY = this.height - 10 - RIGHT_BTN;
+        if (zoomInY > ry + RIGHT_BTN + 8) {
+            if (isInside(mx, my, rx, zoomInY, RIGHT_BTN, RIGHT_BTN)) {
+                playClickSound();
+                this.camera.zoomSmoothAt(1.3, this.width * 0.5, this.height * 0.5, this.width, this.height);
+                return true;
+            }
+            if (isInside(mx, my, rx, zoomOutY, RIGHT_BTN, RIGHT_BTN)) {
+                playClickSound();
+                this.camera.zoomSmoothAt(-1.3, this.width * 0.5, this.height * 0.5, this.width, this.height);
+                return true;
+            }
+        }
+
+        // 4. Bottom Quick-Structure Dock
+        if (handleBottomDockClick(mx, my, dimId)) {
+            return true;
+        }
+
+        // 5. Slide-out Side Drawer
+        if (!this.drawerOpen || this.drawerSlideAnim < 0.5f) {
+            return false;
+        }
+        int dx = currentDrawerX();
+        int drawerH = drawerHeight();
+        if (!isInside(mx, my, dx, DRAWER_Y, DRAWER_W, drawerH)) {
+            return false;
+        }
+
+        if (isInside(mx, my, dx + DRAWER_W - 18, DRAWER_Y + 2, 16, 16)) {
+            playClickSound();
+            this.drawerOpen = false;
+            syncEditBoxVisibility();
+            return true;
+        }
+
+        String dimKey = viewedDimensionKey();
+        if (this.activeTab == TAB_STRUCTURES) {
+            return handleStructuresTabClick(mx, my, dx, dimId, drawerH);
+        }
+        if (this.activeTab == TAB_BIOMES) {
+            return handleBiomesTabClick(mx, my, dimId, drawerH);
+        }
+        return handleWaypointsTabClick(mx, my, dx, dimKey, drawerH);
+    }
+
+    private boolean handleBottomDockClick(double mx, double my, int dimId) {
+        int dockH = BOTTOM_TILE + 6;
+        if (!isInside(mx, my, this.bottomDockX, this.bottomDockY, this.bottomDockW, dockH)) {
+            return false;
+        }
+        int[] kinds = StructurePin.kindsForDimension(dimId);
+        int tileStartX = this.bottomDockX + 5;
+        if (this.bottomDockHasPaging) {
+            if (isInside(mx, my, this.bottomDockX + 2, this.bottomDockY + 2, 17, dockH - 4)) {
+                playClickSound();
+                this.bottomDockScroll = Math.max(0, this.bottomDockScroll - 3);
+                return true;
+            }
+            int rightArrX = this.bottomDockX + this.bottomDockW - 19;
+            if (isInside(mx, my, rightArrX, this.bottomDockY + 2, 17, dockH - 4)) {
+                playClickSound();
+                int maxScroll = Math.max(0, kinds.length - this.bottomDockVisibleCount);
+                this.bottomDockScroll = Math.min(maxScroll, this.bottomDockScroll + 3);
+                return true;
+            }
+            tileStartX = this.bottomDockX + 21;
+        }
+
+        int step = BOTTOM_TILE + BOTTOM_GAP;
+        int end = Math.min(kinds.length, this.bottomDockScroll + this.bottomDockVisibleCount);
+        for (int i = this.bottomDockScroll; i < end; i++) {
+            int tx = tileStartX + (i - this.bottomDockScroll) * step;
+            int ty = this.bottomDockY + 3;
+            if (isInside(mx, my, tx, ty, BOTTOM_TILE, BOTTOM_TILE)) {
+                playClickSound();
+                int kind = kinds[i];
+                if (!this.config.enableStructurePrediction) {
+                    this.pendingEnableKindAfterWarn = kind;
+                    this.structWarnOpen = true;
+                    syncEditBoxVisibility();
+                } else {
+                    this.config.structureMask ^= StructurePin.bit(kind);
+                    this.config.save();
+                }
+                return true;
+            }
+        }
+        return true;
+    }
+
+    private boolean handleStructuresTabClick(double mx, double my, int dx, int dimId, int drawerH) {
+        int topY = DRAWER_Y + DRAWER_HEADER_H + 6;
+        int listBottom = DRAWER_Y + drawerH - 6;
+
+        if (!this.config.enableStructurePrediction) {
+            int cardH = Math.min(104, Math.max(70, listBottom - topY - 4));
+            int enableY = topY + cardH - 24;
+            if (isInside(mx, my, dx + 12, enableY, DRAWER_W - 24, 18)) {
+                playClickSound();
+                this.pendingEnableKindAfterWarn = -1;
+                this.structWarnOpen = true;
+                syncEditBoxVisibility();
+                return true;
+            }
+            return true;
+        }
+
+        int findX = dx + DRAWER_W - 48;
+        if (isInside(mx, my, findX, topY, 42, 18)) {
+            playClickSound();
+            jumpToNearestFilteredStructure();
+            return true;
+        }
+        int btnY = topY + 22;
+        int halfW = (DRAWER_W - 18) / 2;
+        List<Integer> kinds = filteredStructureKinds(dimId);
+        if (isInside(mx, my, dx + 6, btnY, halfW, 16)) {
+            playClickSound();
+            for (int kind : kinds) {
+                this.config.structureMask |= StructurePin.bit(kind);
+            }
+            this.config.save();
+            return true;
+        }
+        int noneX = dx + 12 + halfW;
+        if (isInside(mx, my, noneX, btnY, halfW, 16)) {
+            playClickSound();
+            for (int kind : kinds) {
+                this.config.structureMask &= ~StructurePin.bit(kind);
+            }
+            this.config.save();
+            return true;
+        }
+
+        int listTop = btnY + 20;
+        int visibleRows = Math.max(1, (listBottom - listTop) / ROW_H);
+        if (my >= listTop && my < listBottom) {
+            int rowIdx = (int) ((my - listTop) / ROW_H);
+            int idx = this.drawerScroll + rowIdx;
+            if (rowIdx < visibleRows && idx >= 0 && idx < kinds.size()) {
+                playClickSound();
+                this.config.structureMask ^= StructurePin.bit(kinds.get(idx));
+                this.config.save();
+                return true;
+            }
+        }
+        return true;
     }
 
     private boolean handleBiomesTabClick(double mx, double my, int dimId, int drawerH) {
-        int listTop = DRAWER_Y + TAB_H + 30;
+        int listTop = DRAWER_Y + DRAWER_HEADER_H + 30;
         int listBottom = DRAWER_Y + drawerH - 6;
         if (my < listTop || my >= listBottom) {
-            return false;
+            return true;
         }
         List<BiomeCatalog.Entry> biomes = filteredBiomes(dimId);
         int idx = this.drawerScroll + (int) ((my - listTop) / ROW_H);
@@ -2070,25 +2886,27 @@ public final class WorldMapScreen extends Screen {
             jumpToNearestBiome(biomes.get(idx));
             return true;
         }
-        return false;
+        return true;
     }
 
-    private boolean handleWaypointsTabClick(double mx, double my, String dimKey, int drawerH) {
+    private boolean handleWaypointsTabClick(double mx, double my, int dx, String dimKey, int drawerH) {
         int addBtnH = 20;
         int addY = DRAWER_Y + drawerH - addBtnH - 6;
-        if (isInside(mx, my, DRAWER_X + 6, addY, DRAWER_W - 12, addBtnH)) {
+        if (isInside(mx, my, dx + 6, addY, DRAWER_W - 12, addBtnH)) {
             playClickSound();
-            int px = (this.minecraft != null && this.minecraft.player != null)
+            int px = (viewedDimensionId() == playerDimensionId()
+                    && this.minecraft != null && this.minecraft.player != null)
                     ? (int) Math.floor(this.minecraft.player.getX())
                     : (int) Math.floor(this.camera.centerX());
-            int pz = (this.minecraft != null && this.minecraft.player != null)
+            int pz = (viewedDimensionId() == playerDimensionId()
+                    && this.minecraft != null && this.minecraft.player != null)
                     ? (int) Math.floor(this.minecraft.player.getZ())
                     : (int) Math.floor(this.camera.centerZ());
             openWaypointDialog(px, pz);
             return true;
         }
 
-        int listTop = DRAWER_Y + TAB_H + 6;
+        int listTop = DRAWER_Y + DRAWER_HEADER_H + 6;
         int listBottom = addY - 4;
         if (my < listTop || my >= listBottom) {
             return true;
@@ -2102,7 +2920,7 @@ public final class WorldMapScreen extends Screen {
             return true;
         }
 
-        int delX = DRAWER_X + DRAWER_W - 22;
+        int delX = dx + DRAWER_W - 22;
         playClickSound();
         if (idx < dimWaypoints.size()) {
             Waypoint wp = dimWaypoints.get(idx);
@@ -2122,10 +2940,8 @@ public final class WorldMapScreen extends Screen {
             } else if (mx >= tpX) {
                 teleportTo(wp.x(), wp.z());
             } else {
-                this.camera.centerOn(wp.x(), wp.z());
-                if (this.camera.blocksPerPixel() > 4.0) {
-                    this.camera.resetZoom();
-                }
+                this.camera.flyTo(wp.x(), wp.z(), 4.0);
+                triggerTargetPulse(wp.x(), wp.z(), viewedDimensionId(), wp.color());
             }
         } else {
             DeathPoint dp = dimDeaths.get(idx - dimWaypoints.size());
@@ -2135,10 +2951,8 @@ public final class WorldMapScreen extends Screen {
             } else if (mx >= dTpX) {
                 teleportTo(dp.x(), dp.z());
             } else {
-                this.camera.centerOn(dp.x(), dp.z());
-                if (this.camera.blocksPerPixel() > 4.0) {
-                    this.camera.resetZoom();
-                }
+                this.camera.flyTo(dp.x(), dp.z(), 4.0);
+                triggerTargetPulse(dp.x(), dp.z(), viewedDimensionId(), COL_DEATH_ACCENT);
             }
         }
         return true;
@@ -2222,6 +3036,10 @@ public final class WorldMapScreen extends Screen {
                     playClickSound();
                     this.config.enableStructurePrediction = true;
                     this.config.structureDisclaimerAccepted = true;
+                    if (this.pendingEnableKindAfterWarn >= 0) {
+                        this.config.structureMask |= StructurePin.bit(this.pendingEnableKindAfterWarn);
+                    }
+                    this.pendingEnableKindAfterWarn = -1;
                     this.config.save();
                     this.structWarnOpen = false;
                     syncFromConfig();
@@ -2230,6 +3048,7 @@ public final class WorldMapScreen extends Screen {
                 if (isInside(mx, my, x + 20 + btnW, btnY, btnW, 20)
                         || !isInside(mx, my, x, y, WARN_W, WARN_H)) {
                     playClickSound();
+                    this.pendingEnableKindAfterWarn = -1;
                     this.structWarnOpen = false;
                     syncEditBoxVisibility();
                     return true;
@@ -2257,15 +3076,14 @@ public final class WorldMapScreen extends Screen {
             }
         }
         if (event.isLeftMouse()) {
-            if (handleToolbarAndDrawerClick(event.x(), event.y())) {
-                return true;
-            }
+            // Check EditBox clicks first so clicking X / Z / Search focuses cleanly
             if (super.mouseClicked(event, isDoubleClick)) {
                 return true;
             }
-            if (this.searchBox != null) {
-                this.searchBox.setFocused(false);
+            if (handleHudAndDocksClick(event.x(), event.y())) {
+                return true;
             }
+            clearInputFocus();
             this.mapDragging = true;
             return true;
         }
@@ -2281,6 +3099,18 @@ public final class WorldMapScreen extends Screen {
             return true;
         }
         return super.mouseClicked(event, isDoubleClick);
+    }
+
+    private void clearInputFocus() {
+        if (this.searchBox != null) {
+            this.searchBox.setFocused(false);
+        }
+        if (this.coordXBox != null) {
+            this.coordXBox.setFocused(false);
+        }
+        if (this.coordZBox != null) {
+            this.coordZBox.setFocused(false);
+        }
     }
 
     @Override
@@ -2299,7 +3129,6 @@ public final class WorldMapScreen extends Screen {
                 this.ctxWorldX = this.camera.screenToBlockX(event.x(), this.width);
                 this.ctxWorldY = StructurePin.SURFACE_Y_NONE;
                 this.ctxWorldZ = this.camera.screenToBlockZ(event.y(), this.height);
-                // Snap RMB target to hovered structure pin (preserving exact underground Y!)
                 if (this.config.enableStructurePrediction && !this.cachedStructures.isEmpty()) {
                     double bpp = this.camera.blocksPerPixel();
                     double halfW = this.width * 0.5;
@@ -2315,8 +3144,10 @@ public final class WorldMapScreen extends Screen {
                         }
                     }
                 }
-                this.ctxMenuX = Math.max(6, Math.min(this.width - CTX_MENU_W - 6, (int) event.x()));
-                this.ctxMenuY = Math.max(TOP_Y + TOP_H + 4, Math.min(this.height - menuH - 6, (int) event.y()));
+                this.ctxMenuX = Math.max(RULER_THICKNESS + 4,
+                        Math.min(this.width - CTX_MENU_W - 6, (int) event.x()));
+                this.ctxMenuY = Math.max(TOP_BAR_Y + TOP_BAR_H + 4,
+                        Math.min(this.height - menuH - 6, (int) event.y()));
                 this.ctxMenuOpen = true;
                 return true;
             }
@@ -2358,13 +3189,24 @@ public final class WorldMapScreen extends Screen {
         if (this.wpDialogOpen || this.structWarnOpen) {
             return true;
         }
-        if (this.drawerOpen && isInside(mouseX, mouseY, DRAWER_X, DRAWER_Y, DRAWER_W, drawerHeight())) {
+        if (this.drawerOpen
+                && this.drawerSlideAnim > 0.5f
+                && isInside(mouseX, mouseY, currentDrawerX(), DRAWER_Y, DRAWER_W, drawerHeight())) {
             this.drawerScroll = Math.max(0, this.drawerScroll - (int) Math.signum(scrollY));
+            return true;
+        }
+        if (this.bottomDockHasPaging
+                && isInside(mouseX, mouseY, this.bottomDockX, this.bottomDockY,
+                        this.bottomDockW, BOTTOM_TILE + 6)) {
+            int[] kinds = StructurePin.kindsForDimension(viewedDimensionId());
+            int maxScroll = Math.max(0, kinds.length - this.bottomDockVisibleCount);
+            this.bottomDockScroll = Math.max(0, Math.min(maxScroll,
+                    this.bottomDockScroll - (int) Math.signum(scrollY) * 2));
             return true;
         }
         if (scrollY != 0.0) {
             this.ctxMenuOpen = false;
-            this.camera.zoom(scrollY);
+            this.camera.zoomSmoothAt(scrollY, mouseX, mouseY, this.width, this.height);
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
@@ -2375,6 +3217,7 @@ public final class WorldMapScreen extends Screen {
         int key = event.key();
         if (this.structWarnOpen) {
             if (key == InputConstants.KEY_ESCAPE) {
+                this.pendingEnableKindAfterWarn = -1;
                 this.structWarnOpen = false;
                 syncEditBoxVisibility();
                 return true;
@@ -2395,6 +3238,20 @@ public final class WorldMapScreen extends Screen {
             return super.keyPressed(event);
         }
 
+        if ((this.coordXBox != null && this.coordXBox.isFocused())
+                || (this.coordZBox != null && this.coordZBox.isFocused())) {
+            if (key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER) {
+                playClickSound();
+                tryJumpFromTopCoordinateBoxes();
+                return true;
+            }
+            if (key == InputConstants.KEY_ESCAPE) {
+                clearInputFocus();
+                return true;
+            }
+            return super.keyPressed(event);
+        }
+
         if (this.searchBox != null && this.searchBox.isFocused()) {
             if (key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER) {
                 playClickSound();
@@ -2404,7 +3261,7 @@ public final class WorldMapScreen extends Screen {
                 if (this.activeTab == TAB_STRUCTURES) {
                     jumpToNearestFilteredStructure();
                 } else if (this.activeTab == TAB_BIOMES) {
-                    List<BiomeCatalog.Entry> matched = filteredBiomes(activeDimensionId());
+                    List<BiomeCatalog.Entry> matched = filteredBiomes(viewedDimensionId());
                     if (!matched.isEmpty()) {
                         jumpToNearestBiome(matched.get(0));
                     }
@@ -2430,6 +3287,12 @@ public final class WorldMapScreen extends Screen {
 
         if (this.toggleMapKey != null && this.toggleMapKey.matches(event)) {
             onClose();
+            return true;
+        }
+        if (key == InputConstants.KEY_T) {
+            playClickSound();
+            this.config.showTerrainView = !this.config.showTerrainView;
+            this.config.save();
             return true;
         }
         if (key == InputConstants.KEY_C) {
@@ -2459,14 +3322,8 @@ public final class WorldMapScreen extends Screen {
         if (key == InputConstants.KEY_R
                 || key == InputConstants.KEY_SPACE
                 || key == InputConstants.KEY_HOME) {
-            if (this.minecraft != null && this.minecraft.player != null) {
-                playClickSound();
-                LocalPlayer p = this.minecraft.player;
-                this.camera.centerOn(p.getX(), p.getZ());
-                if (key == InputConstants.KEY_R) {
-                    this.camera.resetZoom();
-                }
-            }
+            playClickSound();
+            centerOnPlayerAnimated(key == InputConstants.KEY_R);
             return true;
         }
         return super.keyPressed(event);

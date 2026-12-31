@@ -148,7 +148,7 @@ fn context_seed_tiles_structures_spawn_and_real_chunks_are_leak_free() {
                 2.0,
                 32,
                 32,
-                7,
+                15,
                 rgba.as_mut_ptr(),
                 rgba.len(),
             )

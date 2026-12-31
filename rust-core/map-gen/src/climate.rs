@@ -16,7 +16,10 @@ use crate::biome_table::{
 use crate::cubiomes_ext::EndSurfaceNoise;
 use crate::rng::{LegacyRandom, McRandom, XoroshiroRandom};
 use crate::rtree::ClimateRTree;
-use crate::splines::{SplineInput, overworld_depth, overworld_offset, preliminary_surface_level};
+use crate::splines::{
+    SplineInput, continuous_surface_height, overworld_depth, overworld_offset,
+    preliminary_surface_level,
+};
 use crate::vanilla_noise::{NormalNoise, NormalNoiseSpec, SimplexNoise, end_outer_island_height};
 
 // Exact Minecraft 26.4.1 `data/minecraft/worldgen/noise/*.json` parameters:
@@ -169,6 +172,23 @@ pub struct BiomeSample {
     pub relief: f32,
 }
 
+/// Rich surface sample at a 4×4 quart used by the realistic Top-Down Terrain View synthesizer.
+#[derive(Debug, Clone, Copy)]
+pub struct TerrainQuartSample {
+    /// Vanilla biome index into [`crate::biome_table::BIOME_NAMES`].
+    pub biome_id: u16,
+    /// Continuous terrain elevation in world blocks (Overworld `[-60..316]`, Nether/End proxy).
+    pub height_y: f32,
+    /// Climate temperature (`~ -1.2 .. +1.2`).
+    pub temperature: f32,
+    /// Climate vegetation/humidity (`~ -1.0 .. +1.0`).
+    pub vegetation: f32,
+    /// Climate erosion (`~ -1.0 .. +1.0`).
+    pub erosion: f32,
+    /// Climate ridge / weirdness (`~ -1.0 .. +1.0`).
+    pub ridge: f32,
+}
+
 /// Immutable, thread-safe (`Send + Sync`) Minecraft 26.4.1 biome generator for a single world seed.
 #[derive(Debug)]
 pub struct WorldBiomeGenerator {
@@ -298,9 +318,110 @@ impl WorldBiomeGenerator {
     }
 
     /// Samples the biome at **block** coordinates `(block_x, block_z)` (using quart `x >> 2, z >> 2`).
+    /// Samples the biome at **block** coordinates `(block_x, block_z)` (using quart `x >> 2, z >> 2`).
     #[inline]
     pub fn sample_block(&self, dimension: Dimension, block_x: i32, block_z: i32) -> BiomeSample {
         self.sample_quart(dimension, block_x >> 2, block_z >> 2)
+    }
+
+    /// Samples full surface terrain attributes (biome, continuous block height, temperature,
+    /// vegetation, erosion, ridge) at `(dimension, block_x, block_z)` in a single pass for the
+    /// Top-Down Terrain View renderer.
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn sample_terrain_point(
+        &self,
+        dimension: Dimension,
+        block_x: i32,
+        block_z: i32,
+    ) -> TerrainQuartSample {
+        let qx = block_x >> 2;
+        let qz = block_z >> 2;
+        match dimension {
+            Dimension::Overworld => {
+                let bx = f64::from(qx << 2);
+                let bz = f64::from(qz << 2);
+                let sx = f64::from(self.ow_offset.get(bx * 0.25, 0.0, bz * 0.25) * 4.0);
+                let sz = f64::from(self.ow_offset.get(bz * 0.25, bx * 0.25, 0.0) * 4.0);
+                let nx = bx * 0.25 + sx;
+                let nz = bz * 0.25 + sz;
+
+                let temp = self.ow_temp.get(nx, 0.0, nz);
+                let veg = self.ow_veg.get(nx, 0.0, nz);
+                let cont = self.ow_cont.get(nx, 0.0, nz);
+                let eros = self.ow_eros.get(nx, 0.0, nz);
+                let ridge = self.ow_ridge.get(nx, 0.0, nz);
+
+                let target = [
+                    quantize_coord(temp),
+                    quantize_coord(veg),
+                    quantize_coord(cont),
+                    quantize_coord(eros),
+                    0,
+                    quantize_coord(ridge),
+                    0,
+                ];
+                let biome_id = overworld_rtree().search(target);
+                let spline_in = SplineInput::new(cont, eros, ridge);
+                // Continuous spline height + subtle local offset undulation (~ ±2.5 blocks)
+                let base_y = continuous_surface_height(spline_in);
+                #[allow(clippy::cast_possible_truncation)]
+                let detail_y = (sx as f32) * 0.42 + ridge * 1.35;
+                TerrainQuartSample {
+                    biome_id,
+                    height_y: base_y + detail_y,
+                    temperature: temp,
+                    vegetation: veg,
+                    erosion: eros,
+                    ridge,
+                }
+            }
+            Dimension::Nether => {
+                let bx = f64::from(qx << 2) * 0.25;
+                let bz = f64::from(qz << 2) * 0.25;
+                let temp = self.nether_temp.get(bx, 0.0, bz);
+                let veg = self.nether_veg.get(bx, 0.0, bz);
+                let target = [quantize_coord(temp), quantize_coord(veg), 0, 0, 0, 0, 0];
+                let biome_id = nether_rtree().search(target);
+                // Approximate Nether cavern basin floor around lava sea Y=31..72
+                let basin = 44.0 + (temp * 14.0 + veg * 11.0) - (temp - veg).abs() * 16.0;
+                TerrainQuartSample {
+                    biome_id,
+                    height_y: basin,
+                    temperature: temp,
+                    vegetation: veg,
+                    erosion: temp - veg,
+                    ridge: temp + veg,
+                }
+            }
+            Dimension::End => {
+                let s = self.sample_end_quart(qx, qz);
+                // Exact block-level outer island height for crisp End island coastlines
+                let island_h = if s.biome_id == BIOME_THE_END {
+                    let d2 = i64::from(block_x)
+                        .saturating_mul(i64::from(block_x))
+                        .saturating_add(i64::from(block_z).saturating_mul(i64::from(block_z)));
+                    if d2 <= 112 * 112 {
+                        64.0 - ((d2 as f32).sqrt() * 0.14)
+                    } else {
+                        -20.0
+                    }
+                } else {
+                    let cell_x = block_x >> 3;
+                    let cell_z = block_z >> 3;
+                    let raw = end_outer_island_height(&self.end_island, cell_x, cell_z);
+                    if raw > -8.0 { 56.0 + raw * 0.35 } else { -20.0 }
+                };
+                TerrainQuartSample {
+                    biome_id: s.biome_id,
+                    height_y: island_h,
+                    temperature: 0.0,
+                    vegetation: 0.0,
+                    erosion: s.relief,
+                    ridge: s.relief,
+                }
+            }
+        }
     }
 
     /// Returns Overworld `(continents, erosion, ridges)` at `(block_x, block_z)` for spline

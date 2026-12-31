@@ -1,8 +1,8 @@
-# Контракт C-ABI v11 и Java FFM
+# Контракт C-ABI v12 и Java FFM
 
 > **Языки:** [English](../en/ffi-abi.md) | **Русский**
 
-Библиотека `rustmap_native` (`rust-core/map-ffi`) экспортирует плоский panic-safe (`catch_unwind`) C-ABI (`rm_abi_version() == 11`), вызываемый напрямую из Java 25+ через `java.lang.foreign` (`FfmNativeBridge`) без JNI и без флага `--enable-native-access=ALL-UNNAMED`.
+Библиотека `rustmap_native` (`rust-core/map-ffi`) экспортирует плоский panic-safe (`catch_unwind`) C-ABI (`rm_abi_version() == 12`), вызываемый напрямую из Java 25+ через `java.lang.foreign` (`FfmNativeBridge`) без JNI и без флага `--enable-native-access=ALL-UNNAMED`.
 
 ## Бинарная раскладка структур (`#[repr(C)]`)
 
@@ -14,7 +14,7 @@
 
 - **Жизненный цикл и контроль утечек:** `rm_abi_version`, `rm_live_objects`, `rm_context_new`, `rm_context_free`, `rm_context_describe`, `rm_bytes_ptr`, `rm_bytes_len`, `rm_bytes_free`.
 - **Мир, сид, биомы и спавн:** `rm_dimension_from_key`, `rm_player_update`, `rm_set_world_seed`, `rm_sample_biome_name`, `rm_find_nearest_biome`, `rm_estimate_spawn`.
-- **2D-атлас и слои:** `rm_render_2d_map` (неблокирующий построчно-кэшированный `rayon`-композитор с прямой записью в direct-буфер `NativeImage`; флаги `RM_OVERLAY_REAL_CHUNKS`, `RM_OVERLAY_CHUNK_GRID`, `RM_OVERLAY_SLIME_CHUNKS`), `rm_ingest_chunks`, `rm_remove_chunk`, `rm_cache_stats`, `rm_cache_clear`.
+- **2D-атлас и слои:** `rm_render_2d_map` (неблокирующий построчно-кэшированный `rayon`-композитор с прогрессивной LOD-пирамидой и плавным 240 мс замещением реальными чанками; флаги `RM_OVERLAY_REAL_CHUNKS`, `RM_OVERLAY_CHUNK_GRID`, `RM_OVERLAY_SLIME_CHUNKS`, `RM_OVERLAY_TERRAIN_VIEW`), `rm_ingest_chunks`, `rm_remove_chunk`, `rm_cache_stats`, `rm_cache_clear`.
 - **Поиск 26 типов структур:** `rm_find_structures` (мгновенное асинхронное чтение видимой области с фоновым дорасчётом в `rustmap-struct-worker` и `rustmap-strongholds`), `rm_find_nearest_structure` (поиск расширяющимися кольцами и спиралью чанков).
 
 ## Владение памятью и инварианты безопасности

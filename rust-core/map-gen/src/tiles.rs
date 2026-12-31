@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use crate::biome_colors::{biome_rgb, is_water_biome};
 use crate::biome_table::BIOME_THE_END;
 use crate::climate::{BiomeSample, WorldBiomeGenerator};
+use crate::terrain::generate_terrain_tile;
 
 /// Side length of each cached RGBA8 map tile in pixels (`128 x 128 x 4 = 64 KiB`).
 pub const TILE_SIZE: usize = 128;
@@ -22,11 +23,24 @@ pub const MAX_ZOOM_LEVEL: u8 = 6;
 /// Default maximum cached tiles in RAM (`2048 * 64 KiB = 128 MiB`).
 pub const DEFAULT_MAX_CACHED_TILES: usize = 2048;
 
-/// Unique key for a tile in the infinite 2D biome atlas.
+/// Visual rendering style for seed-map tiles.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TileStyle {
+    /// Classic flat biome palette with gentle relief & biome border outlines (Chunkbase style).
+    #[default]
+    Biome = 0,
+    /// Realistic top-down surface view with bathymetry, icebergs, beaches, cliffs & forest canopies.
+    Terrain = 1,
+}
+
+/// Unique key for a tile in the infinite 2D biome/terrain atlas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileKey {
     /// Dimension id.
     pub dimension: Dimension,
+    /// Visual style (`Biome` or `Terrain`).
+    pub style: TileStyle,
     /// Power-of-two blocks-per-pixel level (`0..=6` => `1..=64` blocks/pixel).
     pub zoom_level: u8,
     /// Tile X index (`world_min_x = tile_x * TILE_SIZE * (1 << zoom_level)`).
@@ -57,6 +71,12 @@ pub struct MapTile {
 )]
 pub fn generate_tile(biome_gen: &WorldBiomeGenerator, key: TileKey) -> MapTile {
     let zoom = key.zoom_level.min(MAX_ZOOM_LEVEL);
+    if key.style == TileStyle::Terrain {
+        return MapTile {
+            rgba: generate_terrain_tile(biome_gen, key.dimension, zoom, key.tile_x, key.tile_z),
+            arrived_at: Instant::now(),
+        };
+    }
     let step = 1i64 << zoom;
     let tile_span = (TILE_SIZE as i64) * step;
     let base_x = i64::from(key.tile_x) * tile_span;
@@ -389,18 +409,26 @@ impl TileCache {
         &self.tiles
     }
 
-    /// Samples an RGBA8 pixel at world block `(wx, wz)` for `zoom_level`, seamlessly falling back
-    /// to any cached coarser parent tile (`zoom_level + 1..=MAX_ZOOM_LEVEL`) if the exact tile is
-    /// still rendering in the background.
+    /// Samples an RGBA8 pixel at world block `(wx, wz)` for `(style, zoom_level)`, seamlessly
+    /// falling back to any cached coarser parent tile (`zoom_level + 1..=MAX_ZOOM_LEVEL`).
     #[inline]
     pub fn sample_pixel_with_fallback(
         &self,
         dimension: Dimension,
+        style: TileStyle,
         zoom_level: u8,
         wx: i64,
         wz: i64,
     ) -> [u8; 4] {
-        sample_tiles_with_fallback(&self.tiles, dimension, zoom_level, wx, wz, Instant::now())
+        sample_tiles_with_fallback(
+            &self.tiles,
+            dimension,
+            style,
+            zoom_level,
+            wx,
+            wz,
+            Instant::now(),
+        )
     }
 
     /// Number of tiles currently resident in RAM.
@@ -519,6 +547,7 @@ fn spawn_worker(
 pub fn sample_tiles_with_fallback<S: std::hash::BuildHasher>(
     tiles: &HashMap<TileKey, MapTile, S>,
     dimension: Dimension,
+    style: TileStyle,
     zoom_level: u8,
     wx: i64,
     wz: i64,
@@ -531,20 +560,18 @@ pub fn sample_tiles_with_fallback<S: std::hash::BuildHasher>(
         let tz = wz.div_euclid(span) as i32;
         let key = TileKey {
             dimension,
+            style,
             zoom_level: z,
             tile_x: tx,
             tile_z: tz,
         };
         if let Some(tile) = tiles.get(&key) {
-            let px = (wx.rem_euclid(span) / step) as usize;
-            let py = (wz.rem_euclid(span) / step) as usize;
-            let off = (py * TILE_SIZE + px) * 4;
-            let cur = [tile.rgba[off], tile.rgba[off + 1], tile.rgba[off + 2], 255];
+            let cur = sample_tile_pixel(tile, z, zoom_level, wx, wz);
             let elapsed = now.saturating_duration_since(tile.arrived_at).as_secs_f32();
             if elapsed < TILE_FADE_SECS {
                 let t = (elapsed / TILE_FADE_SECS).clamp(0.0, 1.0);
                 let ease = t * t * (3.0 - 2.0 * t);
-                let bg = sample_parent_raw(tiles, dimension, z + 1, wx, wz);
+                let bg = sample_parent_raw(tiles, dimension, style, z + 1, zoom_level, wx, wz);
                 let inv = 1.0 - ease;
                 return [
                     (f32::from(bg[0]) * inv + f32::from(cur[0]) * ease) as u8,
@@ -553,10 +580,51 @@ pub fn sample_tiles_with_fallback<S: std::hash::BuildHasher>(
                     255,
                 ];
             }
-            return cur;
+            return [cur[0], cur[1], cur[2], 255];
         }
     }
     [14, 20, 34, 255]
+}
+
+/// Samples `[R, G, B]` inside `tile` at zoom `z`. When `z > target_zoom` (upscaling a coarser LOD
+/// parent tile while finer tiles stream in), applies smooth within-tile bilinear filtering so
+/// zoom transitions look crisp and progressive instead of blocky.
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn sample_tile_pixel(tile: &MapTile, z: u8, target_zoom: u8, wx: i64, wz: i64) -> [u8; 3] {
+    if z <= target_zoom || z == 0 {
+        let px = ((wx >> u32::from(z)) & 127) as usize;
+        let py = ((wz >> u32::from(z)) & 127) as usize;
+        let off = (py * TILE_SIZE + px) * 4;
+        return [tile.rgba[off], tile.rgba[off + 1], tile.rgba[off + 2]];
+    }
+    let step_mask = (1i64 << z) - 1;
+    let inv_step = 1.0 / ((1u32 << z) as f32);
+    let px0 = ((wx >> u32::from(z)) & 127) as usize;
+    let py0 = ((wz >> u32::from(z)) & 127) as usize;
+    let px1 = (px0 + 1).min(TILE_SIZE - 1);
+    let py1 = (py0 + 1).min(TILE_SIZE - 1);
+    let fx = ((wx & step_mask) as f32) * inv_step;
+    let fy = ((wz & step_mask) as f32) * inv_step;
+
+    let o00 = (py0 * TILE_SIZE + px0) * 4;
+    let o10 = (py0 * TILE_SIZE + px1) * 4;
+    let o01 = (py1 * TILE_SIZE + px0) * 4;
+    let o11 = (py1 * TILE_SIZE + px1) * 4;
+
+    let mut out = [0u8; 3];
+    for (c, slot) in out.iter_mut().enumerate() {
+        let a = f32::from(tile.rgba[o00 + c])
+            + (f32::from(tile.rgba[o10 + c]) - f32::from(tile.rgba[o00 + c])) * fx;
+        let b = f32::from(tile.rgba[o01 + c])
+            + (f32::from(tile.rgba[o11 + c]) - f32::from(tile.rgba[o01 + c])) * fx;
+        *slot = (a + (b - a) * fy) as u8;
+    }
+    out
 }
 
 #[inline]
@@ -568,27 +636,27 @@ pub fn sample_tiles_with_fallback<S: std::hash::BuildHasher>(
 fn sample_parent_raw<S: std::hash::BuildHasher>(
     tiles: &HashMap<TileKey, MapTile, S>,
     dimension: Dimension,
+    style: TileStyle,
     start_zoom: u8,
+    target_zoom: u8,
     wx: i64,
     wz: i64,
-) -> [u8; 4] {
+) -> [u8; 3] {
     for z in start_zoom..=MAX_ZOOM_LEVEL {
         let step = 1i64 << z;
         let span = (TILE_SIZE as i64) * step;
         let key = TileKey {
             dimension,
+            style,
             zoom_level: z,
             tile_x: wx.div_euclid(span) as i32,
             tile_z: wz.div_euclid(span) as i32,
         };
         if let Some(tile) = tiles.get(&key) {
-            let px = (wx.rem_euclid(span) / step) as usize;
-            let py = (wz.rem_euclid(span) / step) as usize;
-            let off = (py * TILE_SIZE + px) * 4;
-            return [tile.rgba[off], tile.rgba[off + 1], tile.rgba[off + 2], 255];
+            return sample_tile_pixel(tile, z, target_zoom, wx, wz);
         }
     }
-    [14, 20, 34, 255]
+    [14, 20, 34]
 }
 
 /// Selects the optimal tile `zoom_level` (`0..=6`) for a given `blocks_per_pixel` scale.
@@ -632,7 +700,9 @@ enum RowTileState<'a> {
 pub struct TileRowCursor<'a, S = std::collections::hash_map::RandomState> {
     tiles: &'a HashMap<TileKey, MapTile, S>,
     dimension: Dimension,
+    style: TileStyle,
     zoom_level: u8,
+    wz: i64,
     now: Instant,
     tile_z_by_zoom: [i32; (MAX_ZOOM_LEVEL as usize) + 1],
     row_base_by_zoom: [usize; (MAX_ZOOM_LEVEL as usize) + 1],
@@ -644,6 +714,7 @@ impl<S: std::hash::BuildHasher> std::fmt::Debug for TileRowCursor<'_, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TileRowCursor")
             .field("dimension", &self.dimension)
+            .field("style", &self.style)
             .field("zoom_level", &self.zoom_level)
             .field("cached_fine_tx", &self.cached_fine_tx)
             .finish_non_exhaustive()
@@ -651,12 +722,13 @@ impl<S: std::hash::BuildHasher> std::fmt::Debug for TileRowCursor<'_, S> {
 }
 
 impl<'a, S: std::hash::BuildHasher> TileRowCursor<'a, S> {
-    /// Creates a scanline cursor for fixed `(dimension, zoom_level, wz)`.
+    /// Creates a scanline cursor for fixed `(dimension, style, zoom_level, wz)`.
     #[inline]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn new(
         tiles: &'a HashMap<TileKey, MapTile, S>,
         dimension: Dimension,
+        style: TileStyle,
         zoom_level: u8,
         wz: i64,
         now: Instant,
@@ -666,8 +738,6 @@ impl<'a, S: std::hash::BuildHasher> TileRowCursor<'a, S> {
         let mut row_base_by_zoom = [0usize; (MAX_ZOOM_LEVEL as usize) + 1];
         for z in clamped_zoom..=MAX_ZOOM_LEVEL {
             let zi = z as usize;
-            // `TILE_SIZE == 128 == 1 << 7`, so `span = 1 << (7 + z)` and arithmetic right shift
-            // matches `div_euclid` / `rem_euclid` across all negative and positive coordinates.
             tile_z_by_zoom[zi] = (wz >> (7 + u32::from(z))) as i32;
             let py = ((wz >> u32::from(z)) & 127) as usize;
             row_base_by_zoom[zi] = py * TILE_SIZE;
@@ -675,7 +745,9 @@ impl<'a, S: std::hash::BuildHasher> TileRowCursor<'a, S> {
         Self {
             tiles,
             dimension,
+            style,
             zoom_level: clamped_zoom,
+            wz,
             now,
             tile_z_by_zoom,
             row_base_by_zoom,
@@ -684,10 +756,18 @@ impl<'a, S: std::hash::BuildHasher> TileRowCursor<'a, S> {
         }
     }
 
-    /// Samples `[r, g, b]` at world X coordinate `wx` along this scanline.
+    /// Samples `[r, g, b]` at world X coordinate `wx` along this scanline, or `[14, 20, 34]` if
+    /// no tile at any LOD level is resident yet.
+    #[inline]
+    pub fn sample_rgb(&mut self, wx: i64) -> [u8; 3] {
+        self.sample_rgb_checked(wx).unwrap_or([14, 20, 34])
+    }
+
+    /// Samples `Some([r, g, b])` at world X coordinate `wx` if a fine or parent LOD tile is
+    /// resident in `tiles`, or `None` if no tile covers `(wx, wz)` yet.
     #[inline]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub fn sample_rgb(&mut self, wx: i64) -> [u8; 3] {
+    pub fn sample_rgb_checked(&mut self, wx: i64) -> Option<[u8; 3]> {
         let fine_tx = (wx >> (7 + u32::from(self.zoom_level))) as i32;
         if fine_tx != self.cached_fine_tx {
             self.cached_fine_tx = fine_tx;
@@ -695,34 +775,38 @@ impl<'a, S: std::hash::BuildHasher> TileRowCursor<'a, S> {
         }
 
         match self.state {
-            RowTileState::Empty => [14, 20, 34],
-            RowTileState::Solid { z, tile } => {
+            RowTileState::Empty => None,
+            RowTileState::Solid { z, tile } => Some(if z == self.zoom_level {
                 let px = ((wx >> u32::from(z)) & 127) as usize;
                 let off = (self.row_base_by_zoom[z as usize] + px) * 4;
                 [tile.rgba[off], tile.rgba[off + 1], tile.rgba[off + 2]]
-            }
+            } else {
+                sample_tile_pixel(tile, z, self.zoom_level, wx, self.wz)
+            }),
             RowTileState::Fading {
                 z,
                 tile,
                 ease,
                 parent,
             } => {
-                let px = ((wx >> u32::from(z)) & 127) as usize;
-                let off = (self.row_base_by_zoom[z as usize] + px) * 4;
-                let cur = [tile.rgba[off], tile.rgba[off + 1], tile.rgba[off + 2]];
+                let cur = if z == self.zoom_level {
+                    let px = ((wx >> u32::from(z)) & 127) as usize;
+                    let off = (self.row_base_by_zoom[z as usize] + px) * 4;
+                    [tile.rgba[off], tile.rgba[off + 1], tile.rgba[off + 2]]
+                } else {
+                    sample_tile_pixel(tile, z, self.zoom_level, wx, self.wz)
+                };
                 let bg = if let Some((pz, ptile)) = parent {
-                    let ppx = ((wx >> u32::from(pz)) & 127) as usize;
-                    let poff = (self.row_base_by_zoom[pz as usize] + ppx) * 4;
-                    [ptile.rgba[poff], ptile.rgba[poff + 1], ptile.rgba[poff + 2]]
+                    sample_tile_pixel(ptile, pz, self.zoom_level, wx, self.wz)
                 } else {
                     [14, 20, 34]
                 };
                 let inv = 1.0 - ease;
-                [
+                Some([
                     (f32::from(bg[0]) * inv + f32::from(cur[0]) * ease) as u8,
                     (f32::from(bg[1]) * inv + f32::from(cur[1]) * ease) as u8,
                     (f32::from(bg[2]) * inv + f32::from(cur[2]) * ease) as u8,
-                ]
+                ])
             }
         }
     }
@@ -734,6 +818,7 @@ impl<'a, S: std::hash::BuildHasher> TileRowCursor<'a, S> {
             let zi = z as usize;
             let key = TileKey {
                 dimension: self.dimension,
+                style: self.style,
                 zoom_level: z,
                 tile_x: (wx >> (7 + u32::from(z))) as i32,
                 tile_z: self.tile_z_by_zoom[zi],
@@ -750,6 +835,7 @@ impl<'a, S: std::hash::BuildHasher> TileRowCursor<'a, S> {
                     for pz in (z + 1)..=MAX_ZOOM_LEVEL {
                         let pkey = TileKey {
                             dimension: self.dimension,
+                            style: self.style,
                             zoom_level: pz,
                             tile_x: (wx >> (7 + u32::from(pz))) as i32,
                             tile_z: self.tile_z_by_zoom[pz as usize],
@@ -786,80 +872,97 @@ mod tests {
         let recent = now.checked_sub(Duration::from_millis(80)).unwrap_or(now);
 
         let mut map = HashMap::new();
-        // Fine tile at (-1, -1) zoom 1 (fading over zoom 3 parent!)
-        let mut fine = generate_tile(
-            &biome_gen,
-            TileKey {
-                dimension: Dimension::Overworld,
-                zoom_level: 1,
-                tile_x: -1,
-                tile_z: -1,
-            },
-        );
-        fine.arrived_at = recent;
-        map.insert(
-            TileKey {
-                dimension: Dimension::Overworld,
-                zoom_level: 1,
-                tile_x: -1,
-                tile_z: -1,
-            },
-            fine,
-        );
+        for style in [TileStyle::Biome, TileStyle::Terrain] {
+            // Fine tile at (-1, -1) zoom 1 (fading over zoom 3 parent!)
+            let mut fine = generate_tile(
+                &biome_gen,
+                TileKey {
+                    dimension: Dimension::Overworld,
+                    style,
+                    zoom_level: 1,
+                    tile_x: -1,
+                    tile_z: -1,
+                },
+            );
+            fine.arrived_at = recent;
+            map.insert(
+                TileKey {
+                    dimension: Dimension::Overworld,
+                    style,
+                    zoom_level: 1,
+                    tile_x: -1,
+                    tile_z: -1,
+                },
+                fine,
+            );
 
-        // Solid fine tile at (0, -1) zoom 1
-        let mut solid = generate_tile(
-            &biome_gen,
-            TileKey {
-                dimension: Dimension::Overworld,
-                zoom_level: 1,
-                tile_x: 0,
-                tile_z: -1,
-            },
-        );
-        solid.arrived_at = old;
-        map.insert(
-            TileKey {
-                dimension: Dimension::Overworld,
-                zoom_level: 1,
-                tile_x: 0,
-                tile_z: -1,
-            },
-            solid,
-        );
+            // Solid fine tile at (0, -1) zoom 1
+            let mut solid = generate_tile(
+                &biome_gen,
+                TileKey {
+                    dimension: Dimension::Overworld,
+                    style,
+                    zoom_level: 1,
+                    tile_x: 0,
+                    tile_z: -1,
+                },
+            );
+            solid.arrived_at = old;
+            map.insert(
+                TileKey {
+                    dimension: Dimension::Overworld,
+                    style,
+                    zoom_level: 1,
+                    tile_x: 0,
+                    tile_z: -1,
+                },
+                solid,
+            );
 
-        // Coarser parent tile at (-1, -1) zoom 3 covering negative regions
-        let mut parent = generate_tile(
-            &biome_gen,
-            TileKey {
-                dimension: Dimension::Overworld,
-                zoom_level: 3,
-                tile_x: -1,
-                tile_z: -1,
-            },
-        );
-        parent.arrived_at = old;
-        map.insert(
-            TileKey {
-                dimension: Dimension::Overworld,
-                zoom_level: 3,
-                tile_x: -1,
-                tile_z: -1,
-            },
-            parent,
-        );
+            // Coarser parent tile at (-1, -1) zoom 3 covering negative regions
+            let mut parent = generate_tile(
+                &biome_gen,
+                TileKey {
+                    dimension: Dimension::Overworld,
+                    style,
+                    zoom_level: 3,
+                    tile_x: -1,
+                    tile_z: -1,
+                },
+            );
+            parent.arrived_at = old;
+            map.insert(
+                TileKey {
+                    dimension: Dimension::Overworld,
+                    style,
+                    zoom_level: 3,
+                    tile_x: -1,
+                    tile_z: -1,
+                },
+                parent,
+            );
+        }
 
-        for wz in [-513_i64, -256, -129, -1] {
-            let mut cursor = TileRowCursor::new(&map, Dimension::Overworld, 1, wz, now);
-            for wx in (-600..=300).step_by(3) {
-                let expected =
-                    sample_tiles_with_fallback(&map, Dimension::Overworld, 1, wx, wz, now);
-                let got = cursor.sample_rgb(wx);
-                assert_eq!(
-                    got,
-                    [expected[0], expected[1], expected[2]],
-                    "mismatch at wx={wx}, wz={wz}"
-                );
+        for style in [TileStyle::Biome, TileStyle::Terrain] {
+            for wz in [-513_i64, -256, -129, -1] {
+                let mut cursor = TileRowCursor::new(&map, Dimension::Overworld, style, 1, wz, now);
+                for wx in (-600..=300).step_by(3) {
+                    let expected = sample_tiles_with_fallback(
+                        &map,
+                        Dimension::Overworld,
+                        style,
+                        1,
+                        wx,
+                        wz,
+                        now,
+                    );
+                    let got = cursor.sample_rgb(wx);
+                    assert_eq!(
+                        got,
+                        [expected[0], expected[1], expected[2]],
+                        "mismatch at style={style:?}, wx={wx}, wz={wz}"
+                    );
+                }
             }
         }
     }

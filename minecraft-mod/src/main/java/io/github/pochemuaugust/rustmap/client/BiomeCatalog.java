@@ -97,4 +97,27 @@ public final class BiomeCatalog {
             default -> OVERWORLD;
         };
     }
+
+    /** Returns the ARGB swatch color for a canonical biome path (e.g. {@code "frozen_ocean"}). */
+    public static int colorForId(String biomeId) {
+        if (biomeId == null || biomeId.isEmpty()) {
+            return 0xFF475569;
+        }
+        for (Entry e : OVERWORLD) {
+            if (e.id().equals(biomeId)) {
+                return e.colorRgb();
+            }
+        }
+        for (Entry e : NETHER) {
+            if (e.id().equals(biomeId)) {
+                return e.colorRgb();
+            }
+        }
+        for (Entry e : END) {
+            if (e.id().equals(biomeId)) {
+                return e.colorRgb();
+            }
+        }
+        return 0xFF64748B;
+    }
 }

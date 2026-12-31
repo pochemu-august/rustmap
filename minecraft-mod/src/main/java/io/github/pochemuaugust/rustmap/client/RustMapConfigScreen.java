@@ -30,13 +30,13 @@ public final class RustMapConfigScreen extends Screen {
     private static final int COL_TEXT_PRIMARY = 0xFFECEFF4;
     private static final int COL_TEXT_SECONDARY = 0xFF8892A2;
     private static final int COL_SWITCH_OFF = 0xFF1D222C;
-    private static final int COL_SWITCH_ON = 0xFF3E4B61;
+    private static final int COL_SWITCH_ON = 0xFF16A34A;
     private static final int COL_KNOB_OFF = 0xFF667184;
-    private static final int COL_KNOB_ON = 0xFFF1F5F9;
+    private static final int COL_KNOB_ON = 0xFFF8FAFC;
     private static final int COL_WARN_ACCENT = 0xFFE8B43C;
 
     private static final int ROW_H = 26;
-    private static final int TOTAL_ROWS = 12;
+    private static final int TOTAL_ROWS = 13;
     private static final int WARN_W = 310;
     private static final int WARN_H = 128;
 
@@ -191,34 +191,39 @@ public final class RustMapConfigScreen extends Screen {
                 cycleVal = Integer.toString(this.config.maxStructurePins);
             }
             case 3 -> {
+                labelKey = "config.rustmap.terrain_view";
+                boolVal = this.config.showTerrainView;
+                accent = 0xFF22C55E;
+            }
+            case 4 -> {
                 labelKey = "config.rustmap.real_chunks";
                 boolVal = this.config.showRealChunks;
             }
-            case 4 -> {
+            case 5 -> {
                 labelKey = "config.rustmap.chunk_grid";
                 boolVal = this.config.showChunkGrid;
             }
-            case 5 -> {
+            case 6 -> {
                 labelKey = "config.rustmap.slime_chunks";
                 boolVal = this.config.showSlimeChunks;
             }
-            case 6 -> {
+            case 7 -> {
                 labelKey = "config.rustmap.spawn_marker";
                 boolVal = this.config.showSpawn;
             }
-            case 7 -> {
+            case 8 -> {
                 labelKey = "config.rustmap.death_markers";
                 boolVal = this.config.showDeaths;
             }
-            case 8 -> {
+            case 9 -> {
                 labelKey = "config.rustmap.show_details";
                 boolVal = this.config.showDetails;
             }
-            case 9 -> {
+            case 10 -> {
                 labelKey = "config.rustmap.disk_cache";
                 boolVal = this.config.enableDiskCache;
             }
-            case 10 -> {
+            case 11 -> {
                 labelKey = "config.rustmap.chunk_budget";
                 cycleVal = this.config.chunkExtractionBudget + " / tick";
             }
@@ -380,39 +385,43 @@ public final class RustMapConfigScreen extends Screen {
                 this.config.save();
             }
             case 3 -> {
-                this.config.showRealChunks = !this.config.showRealChunks;
+                this.config.showTerrainView = !this.config.showTerrainView;
                 this.config.save();
             }
             case 4 -> {
-                this.config.showChunkGrid = !this.config.showChunkGrid;
+                this.config.showRealChunks = !this.config.showRealChunks;
                 this.config.save();
             }
             case 5 -> {
-                this.config.showSlimeChunks = !this.config.showSlimeChunks;
+                this.config.showChunkGrid = !this.config.showChunkGrid;
                 this.config.save();
             }
             case 6 -> {
-                this.config.showSpawn = !this.config.showSpawn;
+                this.config.showSlimeChunks = !this.config.showSlimeChunks;
                 this.config.save();
             }
             case 7 -> {
-                this.config.showDeaths = !this.config.showDeaths;
+                this.config.showSpawn = !this.config.showSpawn;
                 this.config.save();
             }
             case 8 -> {
-                this.config.showDetails = !this.config.showDetails;
+                this.config.showDeaths = !this.config.showDeaths;
                 this.config.save();
             }
             case 9 -> {
-                this.config.enableDiskCache = !this.config.enableDiskCache;
+                this.config.showDetails = !this.config.showDetails;
                 this.config.save();
             }
             case 10 -> {
+                this.config.enableDiskCache = !this.config.enableDiskCache;
+                this.config.save();
+            }
+            case 11 -> {
                 this.config.chunkExtractionBudget = RustMapConfig.nextOption(
                         this.config.chunkExtractionBudget, RustMapConfig.CHUNK_BUDGET_OPTIONS);
                 this.config.save();
             }
-            case 11 -> {
+            case 12 -> {
                 this.config.enableUiSounds = !this.config.enableUiSounds;
                 this.config.save();
             }

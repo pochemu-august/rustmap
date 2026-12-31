@@ -2,6 +2,26 @@
 
 All notable changes to **RustMap** are documented in this file.
 
+## [1.0.0] - 2026-12-31
+
+### Added
+- **Realistic Top-Down Terrain View (`T` / `RM_OVERLAY_TERRAIN_VIEW`, C-ABI v12):**
+  - New procedural top-down surface synthesizer (`rust-core/map-gen/src/terrain.rs`) powered by an `O(1)` analytical continuous Overworld spline height solver (`continuous_surface_height`), rendering unexplored seed regions as if chunks were already loaded from above:
+    - **Ocean Bathymetry & Frozen Ocean Icebergs:** Smooth depth shading from sandy/gravel coastal shelves to abyssal trenches, plus procedural snow-capped icebergs & packed-ice floes with SE water drop-shadows in `Frozen Ocean` / `Deep Frozen Ocean` / `Frozen River`.
+    - **Procedural Forest Canopies:** Biome-specific tree crowns (spruce over podzol/snow, oak/birch, dense dark oak, pale oak, sakura cherry blossoms, tropical jungle/bamboo, acacia) with NW directional sun highlights, clearings, and ground drop-shadows.
+    - **Beaches, Mountain Cliffs, Strata & Dimensions:** Sandy/stony/snowy shorelines, exposed cliff stone on steep gradients, 17-band Badlands terracotta strata, altitude snowlines, glowing Nether lava basins, and crisp End outer-island coastlines & chorus blooms.
+  - Enabled by default and toggleable instantaneously (`0 ms`) against Classic Biome Palette via **`T`** or the right layer dock (both styles coexist in `TileCache`).
+- **Progressive Multi-Resolution LOD Pyramid & Bilinear Upscaling:**
+  - `rm_render_2d_map` prioritizes coarse overview parent tiles (`zoom + 2`) ahead of fine center-out tiles so jumping or zooming anywhere across `±30,000,000` fills the entire screen in `< 1 ms` and progressively sharpens (`6 → 4 → 2 → 0`) with smooth within-tile bilinear parent filtering and 220 ms smoothstep crossfade.
+- **Seamless 240 ms Real-Chunk Replacement:**
+  - Newly explored real chunks (containing exact small lava ponds, cave openings, torches, and player builds) smoothly dissolve over the predicted top-down terrain over 240 ms (`recent_chunks` in `RmContext`) with zero visual pop-in.
+- **Immersive MinecraftSearch-Inspired Dark-Emerald Floating UI (`WorldMapScreen`, `Map2dCamera`):**
+  - **Dynamic Top & Left Coordinate Rulers** (`X →`, `Z ↓`) with adaptive world-block intervals and highlighted `0` axes.
+  - **Top-Left Command Bar:** Click-to-copy Seed pill, **3-Dimension Preview Switcher** (`Overworld` / `Nether` / `The End` with automatic `÷8 / ×8` portal coordinate scaling), inline **`X / Z / Go!`** coordinate jump boxes, and Crosshair Center-on-Player button.
+  - **Left Animated Tool Rail & Right Layer/Zoom Dock:** Smooth cubic slide-out drawer (`Structures`, `Biomes`, `Waypoints`, `Settings`), emerald-lit quick layer toggles, and bottom-right `+ / −` zoom buttons.
+  - **Bottom Quick-Structure Dock & Live Cursor Swatch Pill:** Centered 1-click horizontal structure icon bar + live **`X: ... Z: ... ■ Biome`** readout with colored biome swatch square.
+  - **Smooth Camera & Radar Effects:** Cursor-anchored exponential zoom glide, animated `flyTo` transitions, pin hover lift & glow halo, and dual expanding emerald radar pulse rings on located targets.
+
 ## [0.9.0] - 2026-12-30
 
 ### Performance

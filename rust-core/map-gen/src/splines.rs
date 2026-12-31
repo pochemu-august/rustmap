@@ -164,6 +164,21 @@ pub fn overworld_depth(input: SplineInput, y: i32) -> f32 {
     (grad + overworld_offset(input)) as f32
 }
 
+/// Fast `O(1)` continuous (sub-block) Overworld surface elevation in blocks derived directly from
+/// the analytical zero-crossing of the vanilla `preliminary_surface_level` density equation:
+/// `128.0 * (1.0 + offset - 0.2734375 / factor)`.
+///
+/// Unlike [`preliminary_surface_level`] (which steps in 8-block increments for structure checks),
+/// this continuous height avoids 8-block terrace banding in top-down terrain shading & bathymetry.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub fn continuous_surface_height(input: SplineInput) -> f32 {
+    let offset = overworld_offset(input);
+    let factor = f64::from(overworld_factor(input)).max(0.05);
+    let y = ((0.273_437_5 / factor) - offset) * -128.0 + 128.0;
+    y.clamp(-60.0, 316.0) as f32
+}
+
 /// Evaluates exact `minecraft:overworld/preliminary_surface_level` (in blocks) for `(c, e, w)`.
 #[allow(clippy::cast_possible_truncation)]
 pub fn preliminary_surface_level(input: SplineInput) -> i32 {

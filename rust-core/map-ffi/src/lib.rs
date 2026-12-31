@@ -10,6 +10,7 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
@@ -22,21 +23,26 @@ use map_core::{
     ChunkPos, Dimension, PlayerState, PlayerSummary, SurfaceChunk, WorldCache, decode_chunk_batch,
 };
 use map_gen::{
-    DEFAULT_MAX_CACHED_TILES, StructureCache, TILE_SIZE, TileCache, TileKey, TileRowCursor,
-    WorldBiomeGenerator, biome_name, find_nearest_biome, find_nearest_structure,
-    find_structures_viewport_async, is_slime_chunk, select_zoom_level,
+    DEFAULT_MAX_CACHED_TILES, MAX_ZOOM_LEVEL, StructureCache, TILE_SIZE, TileCache, TileKey,
+    TileRowCursor, TileStyle, WorldBiomeGenerator, biome_name, find_nearest_biome,
+    find_nearest_structure, find_structures_viewport_async, is_slime_chunk, select_zoom_level,
 };
 use rayon::prelude::*;
 
 /// Current C-ABI contract version.
-pub const RM_ABI_VERSION: u32 = 11;
+pub const RM_ABI_VERSION: u32 = 12;
 
-/// Overlay flag bit 0: render explored real chunks on top of the biome seed map.
+/// Overlay flag bit 0: render explored real chunks on top of the seed map.
 pub const RM_OVERLAY_REAL_CHUNKS: u32 = 1 << 0;
 /// Overlay flag bit 1: render Xaero-style 16x16 chunk grid and 512x512 region borders.
 pub const RM_OVERLAY_CHUNK_GRID: u32 = 1 << 1;
 /// Overlay flag bit 2: highlight vanilla Overworld slime chunks.
 pub const RM_OVERLAY_SLIME_CHUNKS: u32 = 1 << 2;
+/// Overlay flag bit 3: render realistic Top-Down Terrain View (`TileStyle::Terrain`) instead of flat biome colors.
+pub const RM_OVERLAY_TERRAIN_VIEW: u32 = 1 << 3;
+
+/// Duration (seconds) over which newly explored real chunks smoothly replace predicted terrain.
+const REAL_CHUNK_FADE_SECS: f32 = 0.24;
 
 /// Default maximum explored real chunks retained in native RAM.
 pub const DEFAULT_WORLD_CACHE_CHUNKS: usize = 32_768;
@@ -169,6 +175,7 @@ pub struct RmContext {
     last_summary: Option<PlayerSummary>,
     update_count: u32,
     world_cache: WorldCache,
+    recent_chunks: HashMap<(Dimension, ChunkPos), Instant>,
     biome_gen: Option<Arc<WorldBiomeGenerator>>,
     tile_cache: TileCache,
     structure_cache: Mutex<StructureCache>,
@@ -215,6 +222,7 @@ pub extern "C" fn rm_context_new() -> *mut RmContext {
             last_summary: None,
             update_count: 0,
             world_cache: WorldCache::new(DEFAULT_WORLD_CACHE_CHUNKS),
+            recent_chunks: HashMap::new(),
             biome_gen: None,
             tile_cache: TileCache::new(DEFAULT_MAX_CACHED_TILES),
             structure_cache: Mutex::new(StructureCache::new()),
@@ -697,17 +705,30 @@ pub unsafe extern "C" fn rm_render_2d_map(
             return RmStatus::InvalidArgument;
         }
 
-        // 1. Pull any tiles completed by the background worker (non-blocking).
+        // 1. Pull any tiles completed by the background worker & prune expired chunk fades.
         let _ = ctx.tile_cache.poll_completed();
+        let frame_now = Instant::now();
+        if !ctx.recent_chunks.is_empty() {
+            ctx.recent_chunks.retain(|_, t| {
+                frame_now.saturating_duration_since(*t).as_secs_f32() < REAL_CHUNK_FADE_SECS
+            });
+        }
 
         let bpp = f64::from(blocks_per_pixel);
         let half_w = f64::from(width) * 0.5;
         let half_h = f64::from(height) * 0.5;
         let zoom_level = select_zoom_level(blocks_per_pixel);
+        let style = if (overlay_flags & RM_OVERLAY_TERRAIN_VIEW) != 0 {
+            TileStyle::Terrain
+        } else {
+            TileStyle::Biome
+        };
         let step = 1i64 << zoom_level;
         let tile_span = (TILE_SIZE as i64) * step;
 
-        // 2. Collect visible tiles sorted center-first and enqueue missing ones asynchronously.
+        // 2. Progressive Multi-Resolution LOD Pyramid:
+        //    First request any missing coarse overview parent tiles (so jumping or zooming out
+        //    anywhere across ±30,000,000 fills the viewport in < 1 ms), then fine center-out tiles.
         if let Some(biome_gen) = ctx.biome_gen.as_ref() {
             let min_wx = (center_x - half_w * bpp)
                 .floor()
@@ -722,6 +743,31 @@ pub unsafe extern "C" fn rm_render_2d_map(
                 .ceil()
                 .clamp(-30_000_000.0, 30_000_000.0) as i64;
 
+            let mut needed = Vec::new();
+            if zoom_level < MAX_ZOOM_LEVEL {
+                let coarse_z = (zoom_level + 2).min(MAX_ZOOM_LEVEL);
+                let coarse_span = (TILE_SIZE as i64) * (1i64 << coarse_z);
+                let c_min_tx = min_wx.div_euclid(coarse_span) as i32;
+                let c_max_tx = max_wx.div_euclid(coarse_span) as i32;
+                let c_min_tz = min_wz.div_euclid(coarse_span) as i32;
+                let c_max_tz = max_wz.div_euclid(coarse_span) as i32;
+                let existing = ctx.tile_cache.tiles_map();
+                for tz in c_min_tz..=c_max_tz {
+                    for tx in c_min_tx..=c_max_tx {
+                        let ckey = TileKey {
+                            dimension,
+                            style,
+                            zoom_level: coarse_z,
+                            tile_x: tx,
+                            tile_z: tz,
+                        };
+                        if !existing.contains_key(&ckey) && needed.len() < 8 {
+                            needed.push(ckey);
+                        }
+                    }
+                }
+            }
+
             let min_tx = min_wx.div_euclid(tile_span) as i32;
             let max_tx = max_wx.div_euclid(tile_span) as i32;
             let min_tz = min_wz.div_euclid(tile_span) as i32;
@@ -729,30 +775,34 @@ pub unsafe extern "C" fn rm_render_2d_map(
             let center_tx = (center_x.floor() as i64).div_euclid(tile_span) as i32;
             let center_tz = (center_z.floor() as i64).div_euclid(tile_span) as i32;
 
-            let mut needed = Vec::new();
+            let mut fine_needed = Vec::new();
             for tz in min_tz..=max_tz {
                 for tx in min_tx..=max_tx {
-                    needed.push(TileKey {
+                    fine_needed.push(TileKey {
                         dimension,
+                        style,
                         zoom_level,
                         tile_x: tx,
                         tile_z: tz,
                     });
                 }
             }
-            needed.sort_by_key(|k| {
+            fine_needed.sort_by_key(|k| {
                 let dx = i64::from(k.tile_x) - i64::from(center_tx);
                 let dz = i64::from(k.tile_z) - i64::from(center_tz);
                 dx * dx + dz * dz
             });
+            needed.extend(fine_needed);
             let _ = ctx.tile_cache.request_visible_async(biome_gen, &needed);
         }
 
-        // 3. Fast parallel compositing (<1.5ms) with parent-tile fallback + explored overlay.
+        // 3. Fast parallel compositing (<1.5ms) with parent-tile fallback + smooth explored overlay.
         // SAFETY: `out_rgba` is valid for writing `expected_bytes` bytes.
         let out_slice = unsafe { slice::from_raw_parts_mut(out_rgba, expected_bytes) };
         let tiles_map = ctx.tile_cache.tiles_map();
         let world_cache = &ctx.world_cache;
+        let recent_chunks = &ctx.recent_chunks;
+        let has_recent_fades = !recent_chunks.is_empty();
         let overlay_real =
             (overlay_flags & RM_OVERLAY_REAL_CHUNKS) != 0 && world_cache.stats().cached_chunks > 0;
         let overlay_grid = (overlay_flags & RM_OVERLAY_CHUNK_GRID) != 0 && blocks_per_pixel <= 3.0;
@@ -765,7 +815,6 @@ pub unsafe extern "C" fn rm_render_2d_map(
             None
         };
         let shade_step = (blocks_per_pixel.round() as i32).max(1);
-        let frame_now = Instant::now();
 
         out_slice
             .par_chunks_mut(w * 4)
@@ -790,11 +839,12 @@ pub unsafe extern "C" fn rm_render_2d_map(
 
                 let mut prev_wx_i64 = (center_x - half_w * bpp).floor() as i64;
                 let mut tile_cursor =
-                    TileRowCursor::new(tiles_map, dimension, zoom_level, wz_i64, frame_now);
+                    TileRowCursor::new(tiles_map, dimension, style, zoom_level, wz_i64, frame_now);
 
                 // Per-scanline horizontal caches cut HashMap & RNG evaluations by ~20-60x.
                 let mut cached_cx = i32::MIN;
                 let mut cached_surf: Option<&SurfaceChunk> = None;
+                let mut cached_real_ease = 1.0_f32;
                 let mut cached_nw_cx = i32::MIN;
                 let mut cached_nw_surf: Option<&SurfaceChunk> = None;
                 let mut cached_slime_cx = i32::MIN;
@@ -819,8 +869,19 @@ pub unsafe extern "C" fn rm_render_2d_map(
                     if overlay_real {
                         if cx != cached_cx {
                             cached_cx = cx;
-                            cached_surf =
-                                world_cache.peek_surface(dimension, ChunkPos::new(cx, cz));
+                            let cpos = ChunkPos::new(cx, cz);
+                            cached_surf = world_cache.peek_surface(dimension, cpos);
+                            cached_real_ease = if has_recent_fades
+                                && cached_surf.is_some()
+                                && let Some(&arr) = recent_chunks.get(&(dimension, cpos))
+                            {
+                                let t = (frame_now.saturating_duration_since(arr).as_secs_f32()
+                                    / REAL_CHUNK_FADE_SECS)
+                                    .clamp(0.0, 1.0);
+                                t * t * (3.0 - 2.0 * t)
+                            } else {
+                                1.0
+                            };
                         }
                         if let Some(surf) = cached_surf {
                             let col = surf.column((wx & 15) as usize, lz);
@@ -844,9 +905,29 @@ pub unsafe extern "C" fn rm_render_2d_map(
                                 let dh = f32::from(col.top_y - nw_y).clamp(-6.0, 6.0);
                                 let shade = 1.0 + dh * 0.045;
                                 let [r, g, b, _] = col.rgba.to_le_bytes();
-                                rgb[0] = (f32::from(r) * shade).clamp(0.0, 255.0) as u8;
-                                rgb[1] = (f32::from(g) * shade).clamp(0.0, 255.0) as u8;
-                                rgb[2] = (f32::from(b) * shade).clamp(0.0, 255.0) as u8;
+                                let real_rgb = [
+                                    (f32::from(r) * shade).clamp(0.0, 255.0) as u8,
+                                    (f32::from(g) * shade).clamp(0.0, 255.0) as u8,
+                                    (f32::from(b) * shade).clamp(0.0, 255.0) as u8,
+                                ];
+                                if cached_real_ease < 0.999
+                                    && let Some(pred) = tile_cursor.sample_rgb_checked(wx_i64)
+                                {
+                                    let inv = 1.0 - cached_real_ease;
+                                    rgb = [
+                                        (f32::from(pred[0]) * inv
+                                            + f32::from(real_rgb[0]) * cached_real_ease)
+                                            as u8,
+                                        (f32::from(pred[1]) * inv
+                                            + f32::from(real_rgb[1]) * cached_real_ease)
+                                            as u8,
+                                        (f32::from(pred[2]) * inv
+                                            + f32::from(real_rgb[2]) * cached_real_ease)
+                                            as u8,
+                                    ];
+                                } else {
+                                    rgb = real_rgb;
+                                }
                                 used_real = true;
                             }
                         }
@@ -927,8 +1008,22 @@ pub unsafe extern "C" fn rm_ingest_chunks(
             return RmStatus::CorruptPayload;
         };
         let count = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+        let now = Instant::now();
+        if !ctx.recent_chunks.is_empty() {
+            ctx.recent_chunks.retain(|_, t| {
+                now.saturating_duration_since(*t).as_secs_f32() < REAL_CHUNK_FADE_SECS
+            });
+        }
         for chunk in &chunks {
-            let _ = ctx.world_cache.upsert(chunk);
+            let was_present = ctx
+                .world_cache
+                .peek_surface(chunk.dimension(), chunk.pos())
+                .is_some();
+            let outcome = ctx.world_cache.upsert(chunk);
+            if !was_present && outcome.surface_changed && ctx.recent_chunks.len() < 256 {
+                ctx.recent_chunks
+                    .insert((chunk.dimension(), chunk.pos()), now);
+            }
         }
         if !out_ingested.is_null() {
             // SAFETY: non-null writable pointer.
@@ -962,6 +1057,8 @@ pub unsafe extern "C" fn rm_remove_chunk(
         let _ = ctx
             .world_cache
             .remove(dimension, ChunkPos::new(chunk_x, chunk_z));
+        ctx.recent_chunks
+            .remove(&(dimension, ChunkPos::new(chunk_x, chunk_z)));
         RmStatus::Ok
     });
     status as i32
@@ -983,6 +1080,13 @@ pub unsafe extern "C" fn rm_cache_stats(ctx: *mut RmContext, out_stats: *mut RmC
             return RmStatus::NullPointer;
         }
         let _ = ctx.tile_cache.poll_completed();
+        if !ctx.recent_chunks.is_empty() {
+            let now = Instant::now();
+            ctx.recent_chunks.retain(|_, t| {
+                now.saturating_duration_since(*t).as_secs_f32() < REAL_CHUNK_FADE_SECS
+            });
+        }
+        let fading_chunks = usize::from(!ctx.recent_chunks.is_empty());
         let wstats = ctx.world_cache.stats();
         let pending_structures = ctx.structure_cache.lock().map_or(0, |sc| {
             u32::try_from(sc.pending_count()).unwrap_or(u32::MAX)
@@ -994,7 +1098,8 @@ pub unsafe extern "C" fn rm_cache_stats(ctx: *mut RmContext, out_stats: *mut RmC
             tile_misses: ctx.tile_cache.misses(),
             tile_evictions: ctx.tile_cache.evictions(),
             chunk_evictions: wstats.evictions,
-            pending_tiles: u32::try_from(ctx.tile_cache.pending_count()).unwrap_or(u32::MAX),
+            pending_tiles: u32::try_from(ctx.tile_cache.pending_count() + fading_chunks)
+                .unwrap_or(u32::MAX),
             pending_structures,
         };
         // SAFETY: `out_stats` is non-null and writable.
@@ -1017,6 +1122,7 @@ pub unsafe extern "C" fn rm_cache_clear(ctx: *mut RmContext) -> i32 {
             return RmStatus::NullPointer;
         };
         ctx.world_cache.clear();
+        ctx.recent_chunks.clear();
         ctx.tile_cache.clear();
         RmStatus::Ok
     });
@@ -1118,7 +1224,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_struct_layouts_are_pinned() {
-        assert_eq!(rm_abi_version(), 11);
+        assert_eq!(rm_abi_version(), 12);
         assert_eq!(size_of::<RmPlayerInfo>(), 56);
         assert_eq!(align_of::<RmPlayerInfo>(), 4);
         assert_eq!(size_of::<RmCacheStats>(), 48);

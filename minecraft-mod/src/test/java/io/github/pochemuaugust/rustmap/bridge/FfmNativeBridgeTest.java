@@ -116,6 +116,22 @@ class FfmNativeBridgeTest {
                             && Byte.toUnsignedInt(rgba.get(centerOff + 2)) == 0
             );
 
+            // Render Top-Down Realistic Terrain View + LOD Pyramid across Overworld, Nether & End.
+            for (int dim = 0; dim < 3; dim++) {
+                rgba.clear();
+                bridge.render2dMap(
+                        dim,
+                        64.0,
+                        -64.0,
+                        4.0f,
+                        64,
+                        64,
+                        NativeBridge.OVERLAY_TERRAIN_VIEW,
+                        rgba
+                );
+                assertEquals(255, Byte.toUnsignedInt(rgba.get(centerOff + 3)));
+            }
+
             // Render near the world border (±29,999,000) without OOM or crash.
             rgba.clear();
             bridge.render2dMap(0, 29_999_000.0, -29_999_000.0, 32.0f, 64, 64, 0, rgba);
@@ -179,6 +195,24 @@ class FfmNativeBridgeTest {
         assertEquals(Map2dCamera.MIN_BLOCKS_PER_PIXEL, cam.blocksPerPixel(), 1e-6);
         cam.zoom(-100.0);
         assertEquals(Map2dCamera.MAX_BLOCKS_PER_PIXEL, cam.blocksPerPixel(), 1e-6);
+
+        cam.resetZoom();
+        cam.flyTo(600.0, -400.0, 2.0);
+        for (int i = 0; i < 40; i++) {
+            cam.tickSmooth(0.05);
+        }
+        assertEquals(600.0, cam.centerX(), 1.0);
+        assertEquals(-400.0, cam.centerZ(), 1.0);
+        assertEquals(2.0, cam.blocksPerPixel(), 0.05);
+
+        int anchorBeforeX = cam.screenToBlockX(250.0, 800);
+        int anchorBeforeZ = cam.screenToBlockZ(180.0, 600);
+        cam.zoomSmoothAt(2.0, 250.0, 180.0, 800, 600);
+        for (int i = 0; i < 40; i++) {
+            cam.tickSmooth(0.05);
+        }
+        assertTrue(Math.abs(cam.screenToBlockX(250.0, 800) - anchorBeforeX) <= 2);
+        assertTrue(Math.abs(cam.screenToBlockZ(180.0, 600) - anchorBeforeZ) <= 2);
     }
 
     @Test

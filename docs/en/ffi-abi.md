@@ -1,8 +1,8 @@
-# C-ABI v11 & Java FFM Contract
+# C-ABI v12 & Java FFM Contract
 
 > **Languages:** **English** | [Русский](../ru/ffi-abi.md)
 
-`rustmap_native` (`rust-core/map-ffi`) exports a flat, panic-safe (`catch_unwind`) C-ABI (`rm_abi_version() == 11`) consumed directly by Java 25+ `java.lang.foreign` (`FfmNativeBridge`) without JNI or `--enable-native-access=ALL-UNNAMED`.
+`rustmap_native` (`rust-core/map-ffi`) exports a flat, panic-safe (`catch_unwind`) C-ABI (`rm_abi_version() == 12`) consumed directly by Java 25+ `java.lang.foreign` (`FfmNativeBridge`) without JNI or `--enable-native-access=ALL-UNNAMED`.
 
 ## Struct Layouts (`#[repr(C)]`)
 
@@ -14,7 +14,7 @@
 
 - **Lifecycle & Leak Diagnostics:** `rm_abi_version`, `rm_live_objects`, `rm_context_new`, `rm_context_free`, `rm_context_describe`, `rm_bytes_ptr`, `rm_bytes_len`, `rm_bytes_free`.
 - **World, Seed, Biomes & Spawn:** `rm_dimension_from_key`, `rm_player_update`, `rm_set_world_seed`, `rm_sample_biome_name`, `rm_find_nearest_biome`, `rm_estimate_spawn`.
-- **2D Atlas & Overlays:** `rm_render_2d_map` (non-blocking scanline-cached `rayon` compositor writing directly into Java's direct `NativeImage` buffer; supports `RM_OVERLAY_REAL_CHUNKS`, `RM_OVERLAY_CHUNK_GRID`, `RM_OVERLAY_SLIME_CHUNKS`), `rm_ingest_chunks`, `rm_remove_chunk`, `rm_cache_stats`, `rm_cache_clear`.
+- **2D Atlas & Overlays:** `rm_render_2d_map` (non-blocking scanline-cached `rayon` compositor with coarse-first LOD pyramid and 240 ms real-chunk dissolve; supports `RM_OVERLAY_REAL_CHUNKS`, `RM_OVERLAY_CHUNK_GRID`, `RM_OVERLAY_SLIME_CHUNKS`, `RM_OVERLAY_TERRAIN_VIEW`), `rm_ingest_chunks`, `rm_remove_chunk`, `rm_cache_stats`, `rm_cache_clear`.
 - **26-Kind Structure Finder:** `rm_find_structures` (zero-stall async viewport reader backed by `rustmap-struct-worker` & `rustmap-strongholds`), `rm_find_nearest_structure` (expanding ring + per-chunk spiral search).
 
 ## Memory Ownership & Safety Invariants

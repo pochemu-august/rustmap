@@ -117,7 +117,9 @@ class StorageAndConfigSecurityTest {
         assertEquals(48_000, cfg.structureSearchRadius);
         assertEquals(320, cfg.maxStructurePins);
         assertEquals(8, cfg.chunkExtractionBudget);
+        assertTrue(cfg.showTerrainView);
         assertEquals(StructurePin.DEFAULT_MASK, cfg.structureMask);
+        assertEquals(0xFF7070D6, BiomeCatalog.colorForId("frozen_ocean"));
     }
 
     @Test

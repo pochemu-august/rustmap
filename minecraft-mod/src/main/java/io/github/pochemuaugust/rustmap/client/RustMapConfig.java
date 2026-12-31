@@ -36,6 +36,7 @@ public final class RustMapConfig {
     public int structureMask = StructurePin.DEFAULT_MASK;
 
     // Map layers & markers
+    public boolean showTerrainView = true;
     public boolean showRealChunks = true;
     public boolean showChunkGrid = false;
     public boolean showSlimeChunks = false;
@@ -75,6 +76,7 @@ public final class RustMapConfig {
         }
         this.structureMask = rawMask & StructurePin.ALL_MASK;
 
+        this.showTerrainView = getBool(props, "showTerrainView", true);
         this.showRealChunks = getBool(props, "showRealChunks", true);
         this.showChunkGrid = getBool(props, "showChunkGrid", false);
         this.showSlimeChunks = getBool(props, "showSlimeChunks", false);
@@ -99,6 +101,7 @@ public final class RustMapConfig {
         props.setProperty("maxStructurePins", Integer.toString(this.maxStructurePins));
         props.setProperty("structureMask", Integer.toString(this.structureMask));
 
+        props.setProperty("showTerrainView", Boolean.toString(this.showTerrainView));
         props.setProperty("showRealChunks", Boolean.toString(this.showRealChunks));
         props.setProperty("showChunkGrid", Boolean.toString(this.showChunkGrid));
         props.setProperty("showSlimeChunks", Boolean.toString(this.showSlimeChunks));
@@ -126,6 +129,7 @@ public final class RustMapConfig {
         this.structureSearchRadius = 48_000;
         this.maxStructurePins = 320;
         this.structureMask = StructurePin.DEFAULT_MASK;
+        this.showTerrainView = true;
         this.showRealChunks = true;
         this.showChunkGrid = false;
         this.showSlimeChunks = false;
